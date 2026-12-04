@@ -415,6 +415,29 @@ body key (`server.go EncodeResponseBody`).
   Deliberate divergence from Go, which restarted instantly.
   `cargo test`: **156 lib tests (6 new backoff unit tests) +
   7 mock-panel interop tests pass, 5 ignored**.
+- **Panel null tolerance — done** (found by the first
+  real-server run of v0.1.0 against the production panel,
+  Dec 4 2026): the real panel sends explicit JSON `null` for
+  every unset field, and `CommonNode`'s plain `String` /
+  `Vec<String>` / `EncSettings` fields rejected it —
+  `json error: invalid type: null, expected a string` — so the
+  node never got past its first config fetch. Go's
+  `encoding/json` maps null to the zero value; serde's
+  `default` only covers *missing* fields. All panel-parsed
+  structs (`CommonNode`, `TlsSettings`, `EncSettings`,
+  `BaseConfig`, `Route`, `FallbackConfig`, `UserInfo`,
+  `UserListBody`) now route nullable fields through
+  `de_null_string` / `de_null_vec` / `de_null_default` helpers
+  in `panel.rs` (null → `""` / empty / zero, Go-compatible).
+  A regression test deserializes the verbatim production
+  config body (VLESS/WS node, nulls in `encryption`,
+  `encryption_settings`, `flow`, `cipher`,
+  `congestion_control`, `obfs`, `obfs_password`,
+  `padding_scheme`, `tls_settings.provider`,
+  `tls_settings.dns_env`) plus the real user-list shape
+  (id + uuid only, null limits). `cargo test`: **158 lib
+  tests (2 new) + 7 mock-panel interop tests pass,
+  5 ignored**.
 - **SNI fallback routing (xray `fallbacks`) — done** (Phase 1 of
   the `rust-rewrite` follow-ups): 3-level SNI/ALPN/path match,
   panel `fallbacks` array or `tls_settings.dest` catch-all,

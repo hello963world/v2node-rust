@@ -13,7 +13,7 @@
 
 use crate::config::NodeConfig;
 use crate::error::Error;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -22,59 +22,116 @@ use std::time::Duration;
 // Panel models (field names are the panel's JSON names, verbatim)
 // ---------------------------------------------------------------------------
 
+// Null tolerance: the real panel sends explicit JSON `null` for unset
+// fields, and Go's `encoding/json` silently maps null (like a missing
+// field) to the zero value. Serde's `default` only covers *missing*
+// fields, so every field the panel may null out goes through one of
+// these helpers instead. They deserialize an `Option<T>`, so they work
+// for the msgpack user list as well as JSON.
+
+/// `null` → `""`.
+pub(crate) fn de_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(|o| o.unwrap_or_default())
+}
+
+/// `null` → empty vec.
+pub(crate) fn de_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<Vec<T>>::deserialize(deserializer).map(|o| o.unwrap_or_default())
+}
+
+/// `null` → `T::default()` (zero for numbers/bools, default struct).
+pub(crate) fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(deserializer).map(|o| o.unwrap_or_default())
+}
+
 /// Node configuration as returned by `GET /api/v2/server/config`.
 /// The body is the node object itself, not wrapped in a `data` envelope.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct CommonNode {
     /// "vmess" | "vless" | "trojan" | "shadowsocks" | "hysteria2" | "tuic" | "anytls"
+    #[serde(deserialize_with = "de_null_string")]
     pub protocol: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub listen_ip: String,
+    #[serde(deserialize_with = "de_null_default")]
     pub server_port: u16,
+    #[serde(deserialize_with = "de_null_vec")]
     pub routes: Vec<Route>,
     pub base_config: Option<BaseConfig>,
     /// 0 = None, 1 = Tls, 2 = Reality.
+    #[serde(deserialize_with = "de_null_default")]
     pub tls: i64,
+    #[serde(deserialize_with = "de_null_default")]
     pub tls_settings: TlsSettings,
     /// "tcp" | "ws" | "grpc" | "httpupgrade" | "splithttp" | "xhttp" | "hysteria" | "tuic"
+    #[serde(deserialize_with = "de_null_string")]
     pub network: String,
     /// Raw JSON network settings (transport-specific).
     pub network_settings: Option<serde_json::Value>,
+    #[serde(deserialize_with = "de_null_vec")]
     pub trusted_x_forwarded_for: Vec<String>,
     /// VLESS: "" or "mlkem768x25519plus".
+    #[serde(deserialize_with = "de_null_string")]
     pub encryption: String,
     /// xray `fallbacks` for TLS inbounds (SNI/ALPN/path → dest).
     /// The Go v2node never configured this, so the panel does not
     /// send it today; when present it is honoured (see
     /// `fallback.rs`). Absent → `tls_settings.dest` is used as the
     /// catch-all fallback dest for TLS nodes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub fallbacks: Vec<crate::fallback::FallbackConfig>,
+    #[serde(deserialize_with = "de_null_default")]
     pub encryption_settings: EncSettings,
+    #[serde(deserialize_with = "de_null_string")]
     pub server_name: String,
     /// VLESS flow, e.g. "xtls-rprx-vision".
+    #[serde(deserialize_with = "de_null_string")]
     pub flow: String,
     /// Shadowsocks cipher.
+    #[serde(deserialize_with = "de_null_string")]
     pub cipher: String,
     /// Shadowsocks server key (2022 mode).
+    #[serde(deserialize_with = "de_null_string")]
     pub server_key: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub congestion_control: String,
+    #[serde(deserialize_with = "de_null_default")]
     pub zero_rtt_handshake: bool,
+    #[serde(deserialize_with = "de_null_vec")]
     pub padding_scheme: Vec<String>,
+    #[serde(deserialize_with = "de_null_default")]
     pub up_mbps: i64,
+    #[serde(deserialize_with = "de_null_default")]
     pub down_mbps: i64,
+    #[serde(deserialize_with = "de_null_string")]
     pub obfs: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub obfs_password: String,
+    #[serde(deserialize_with = "de_null_default")]
     pub ignore_client_bandwidth: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Route {
+    #[serde(default, deserialize_with = "de_null_default")]
     pub id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub r#match: Vec<String>,
     /// "dns" | "block" | "block_ip" | "block_port" | "protocol" |
     /// "route" | "route_ip" | "default_out"
+    #[serde(default, deserialize_with = "de_null_string")]
     pub action: String,
     /// DNS server address, or a JSON-encoded outbound detour config.
     pub action_value: Option<String>,
@@ -86,7 +143,9 @@ pub struct BaseConfig {
     /// Seconds; panel may send int, string or float.
     pub push_interval: serde_json::Value,
     pub pull_interval: serde_json::Value,
+    #[serde(deserialize_with = "de_null_default")]
     pub device_online_min_traffic: i64,
+    #[serde(deserialize_with = "de_null_default")]
     pub node_report_min_traffic: i64,
 }
 
@@ -105,29 +164,44 @@ pub fn interval_to_secs(v: &serde_json::Value) -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct TlsSettings {
+    #[serde(deserialize_with = "de_null_string")]
     pub server_name: String,
+    #[serde(deserialize_with = "de_null_vec")]
     pub server_names: Vec<String>,
+    #[serde(deserialize_with = "de_null_string")]
     pub dest: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub server_port: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub short_id: String,
+    #[serde(deserialize_with = "de_null_vec")]
     pub short_ids: Vec<String>,
+    #[serde(deserialize_with = "de_null_string")]
     pub private_key: String,
-    #[serde(rename = "mldsa65Seed")]
+    #[serde(rename = "mldsa65Seed", deserialize_with = "de_null_string")]
     pub mldsa65_seed: String,
     /// JSON string-encoded number.
     #[serde(deserialize_with = "de_string_u64", default)]
     pub xver: u64,
     /// "none" | "file" | "dns" | "http" | "self" | "remote"
+    #[serde(deserialize_with = "de_null_string")]
     pub cert_mode: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub cert_file: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub key_file: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub tls_cert: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub tls_key: String,
     /// lego DNS provider name.
+    #[serde(deserialize_with = "de_null_string")]
     pub provider: String,
     /// Comma-separated "K=V,K=V".
+    #[serde(deserialize_with = "de_null_string")]
     pub dns_env: String,
     /// "1" => true.
+    #[serde(deserialize_with = "de_null_string")]
     pub reject_unknown_sni: String,
 }
 
@@ -176,12 +250,16 @@ impl TlsSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct EncSettings {
+    #[serde(deserialize_with = "de_null_string")]
     pub mode: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub ticket: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub server_padding: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub private_key: String,
 }
 
@@ -262,17 +340,20 @@ fn unquote_etag(v: &str) -> &str {
 /// is a count of concurrent IPs (0 = unlimited).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserInfo {
+    #[serde(default, deserialize_with = "de_null_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub uuid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub speed_limit: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub device_limit: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct UserListBody {
+    #[serde(deserialize_with = "de_null_vec")]
     pub users: Vec<UserInfo>,
 }
 
@@ -713,5 +794,52 @@ mod tests {
         assert_eq!(n.protocol, "vless");
         assert_eq!(n.tls_settings.xver, 2);
         assert_eq!(n.base_config.as_ref().unwrap().node_report_min_traffic, 0);
+    }
+
+    #[test]
+    fn node_config_real_panel_body_with_nulls_parses() {
+        // Verbatim body returned by a real V2Board panel for a
+        // VLESS/WS node (2026-12-04): unset fields are explicit JSON
+        // nulls, which Go's encoding/json silently mapped to zero
+        // values. Serde's `default` only covers *missing* fields, so
+        // every nullable field needs null tolerance.
+        let json = r#"{"listen_ip":"0.0.0.0","server_port":2052,"network":"ws","network_settings":{"security":"none","path":"/","headers":{"Host":"13.62.45.102"}},"protocol":"vless","tls":0,"tls_settings":{"server_name":"ftp-hetzner.flutterappstore.ir","cert_mode":"none","provider":null,"dns_env":null,"reject_unknown_sni":"0","allow_insecure":"0","fingerprint":"ios"},"encryption":null,"encryption_settings":null,"flow":null,"cipher":null,"congestion_control":null,"zero_rtt_handshake":false,"up_mbps":0,"down_mbps":0,"obfs":null,"obfs_password":null,"padding_scheme":null,"ignore_client_bandwidth":true,"base_config":{"push_interval":60,"pull_interval":60,"node_report_min_traffic":0,"device_online_min_traffic":0}}"#;
+        let n: CommonNode = serde_json::from_str(json).unwrap();
+        assert_eq!(n.protocol, "vless");
+        assert_eq!(n.server_port, 2052);
+        assert_eq!(n.network, "ws");
+        assert_eq!(n.tls, 0);
+        let ws = n.network_settings.as_ref().unwrap();
+        assert_eq!(ws["path"], serde_json::json!("/"));
+        let bc = n.base_config.as_ref().unwrap();
+        assert_eq!(interval_to_secs(&bc.push_interval), 60);
+        assert_eq!(interval_to_secs(&bc.pull_interval), 60);
+        // Nulls land on Go-compatible zero values.
+        assert_eq!(n.encryption, "");
+        assert_eq!(n.encryption_settings, EncSettings::default());
+        assert_eq!(n.flow, "");
+        assert_eq!(n.cipher, "");
+        assert_eq!(n.congestion_control, "");
+        assert_eq!(n.obfs, "");
+        assert_eq!(n.obfs_password, "");
+        assert!(n.padding_scheme.is_empty());
+        assert!(n.routes.is_empty());
+        assert!(n.trusted_x_forwarded_for.is_empty());
+        assert_eq!(n.tls_settings.provider, "");
+        assert_eq!(n.tls_settings.dns_env, "");
+        assert_eq!(n.tls_settings.server_name, "ftp-hetzner.flutterappstore.ir");
+    }
+
+    #[test]
+    fn user_list_real_panel_shape_parses() {
+        // Real panel user shape: only id + uuid; limits absent, and
+        // when present they may be explicit nulls.
+        let json = r#"{"users":[{"id":1,"uuid":"00000000-0000-4000-8000-000000000000"},{"id":2,"uuid":"00000000-0000-4000-8000-000000000001","speed_limit":null,"device_limit":null}]}"#;
+        let body: UserListBody = serde_json::from_str(json).unwrap();
+        assert_eq!(body.users.len(), 2);
+        assert_eq!(body.users[0].speed_limit, 0);
+        assert_eq!(body.users[0].device_limit, 0);
+        assert_eq!(body.users[1].speed_limit, 0);
+        assert_eq!(body.users[1].device_limit, 0);
     }
 }
