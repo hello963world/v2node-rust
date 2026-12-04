@@ -490,6 +490,11 @@ pub struct ConnMeta {
     pub alpn: Option<String>,
     pub peer: Option<SocketAddr>,
     pub local: Option<SocketAddr>,
+    /// Per-connection correlation id minted by the accept loop
+    /// (see `logging::next_conn_id`); empty for connections that
+    /// did not come through `proxy::serve` (tests, QUIC path).
+    /// Carried into the access log record for the connection.
+    pub conn_id: String,
 }
 
 impl ConnMeta {

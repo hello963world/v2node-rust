@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
             // The config is loaded once here for logging + pprof
             // setup; the server loop re-reads it on every reload.
             let config = Config::load(&config_path).await?;
-            logging::init(verbose, config.log_level());
+            logging::init(verbose, &config.log);
 
             if config.pprof_port != 0 {
                 match v2node::pprof::start_pprof(config.pprof_port).await {
@@ -126,6 +126,11 @@ async fn run_once(
     watcher: &mut Option<ConfigWatcher>,
 ) -> anyhow::Result<RunOutcome> {
     let config = Config::load(config_path).await?;
+    // Re-apply the Log section on every (re)load: level/filter,
+    // format, output and access destinations all switch live in
+    // the logging system (see `logging::reconfigure`); the first
+    // call right after `logging::init` is a no-op equivalent.
+    logging::reconfigure(&config.log);
     tracing::info!(nodes = config.nodes.len(), "config loaded");
 
     if config.nodes.is_empty() {
