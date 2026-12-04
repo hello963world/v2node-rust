@@ -23,6 +23,7 @@ pub mod proxy;
 pub mod quic;
 pub mod reality;
 pub mod shadowsocks;
+pub mod supervisor;
 pub mod tls;
 pub mod traffic;
 pub mod transport;
