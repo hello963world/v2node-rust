@@ -5,9 +5,9 @@ import (
 	"fmt"
 
 	log "github.com/sirupsen/logrus"
-	panel "github.com/wyx2685/v2node/api/v2board"
-	"github.com/wyx2685/v2node/conf"
-	"github.com/wyx2685/v2node/core"
+	panel "github.com/hello963world/v2node-rust/api/v2board"
+	"github.com/hello963world/v2node-rust/conf"
+	"github.com/hello963world/v2node-rust/core"
 )
 
 type Node struct {
