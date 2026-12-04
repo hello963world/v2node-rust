@@ -2,7 +2,11 @@
 //!
 //! Implemented (pure Rust, no xray):
 //!   * **VLESS** — wire format per Xray-core: version (1B) + UUID
-//!     (16B) + addons + command (1=TCP, 2=UDP, 3=Mux) + port + address.
+//!     (16B) + addons + command (1=TCP, 2=UDP, 3=Mux) + port +
+//!     address (Mux has NO port/address — the mux.cool frames
+//!     follow the command byte directly; see `mux.rs`). TCP relays
+//!     raw, UDP relays length-prefixed packets to the header
+//!     target (see `udp.rs`), Mux carries mux.cool sessions.
 //!     No own encryption; must run under TLS/REALITY on a public port.
 //!   * **Trojan** — 56-byte hex SHA-224 password + CRLF + command +
 //!     SOCKS5-style address + CRLF, over TLS (or plain TCP when the
@@ -182,6 +186,23 @@ pub fn parse_vless_request(buf: &[u8]) -> Result<VlessRequest, Error> {
         c => return Err(Error::Proxy(format!("vless: unknown command {c}"))),
     };
     pos += 1;
+    if command == VlessCommand::Mux {
+        // xray mux.cool: NO port/address follow the command byte —
+        // the mux frames start immediately (see `mux.rs`). Reading
+        // port+address here misparses the first frame: its length
+        // becomes the "port" and the session id's high byte (0x00)
+        // becomes the address type, producing the infamous
+        // "address: unknown type 0" for every mux client. The
+        // placeholder address is xray's own name for the mux
+        // endpoint.
+        return Ok(VlessRequest {
+            uuid,
+            command,
+            port: 0,
+            address: Address::Domain("v1.mux.cool".into()),
+            header_len: pos,
+        });
+    }
     if buf.len() < pos + 2 {
         return Err(Error::Proxy("vless: truncated port".into()));
     }
@@ -537,10 +558,30 @@ impl VlessHandler {
             )
             .await;
         }
-        if req.command != VlessCommand::Tcp {
-            return Err(Error::Proxy(
-                "vless: only TCP is implemented (no UDP/Mux yet)".into(),
-            ));
+        let key = crate::node::user_tag(&ctx.tag, &uuid_str);
+        let bucket = ctx.bucket_for(&uuid_str).await;
+        let extra = prefix[header_len..].to_vec();
+        // UDP and Mux are stream protocols of their own (length-
+        // prefixed packets / mux.cool sessions — see `udp.rs` and
+        // `mux.rs`); they never carry Vision flow (xray forbids the
+        // combination), so they dispatch before the Vision checks.
+        match req.command {
+            VlessCommand::Udp => {
+                let stream = crate::transport::PrefixedStream::new(extra, stream);
+                return crate::udp::relay_vless_udp_stream(
+                    stream,
+                    &req,
+                    &key,
+                    &ctx.traffic,
+                    bucket,
+                )
+                .await;
+            }
+            VlessCommand::Mux => {
+                let stream = crate::transport::PrefixedStream::new(extra, stream);
+                return crate::mux::serve_mux(stream, &key, &ctx.traffic, bucket).await;
+            }
+            VlessCommand::Tcp => {}
         }
         // XTLS Vision: the node flow and the client flow must agree,
         // and Vision only works over raw TCP under TLS/REALITY (xray:
@@ -586,9 +627,6 @@ impl VlessHandler {
         // send raw bytes, replayed as-is.
         let (read_half, mut write_half) = tokio::io::split(stream);
         write_half.write_all(&vless_response_header()).await?;
-        let key = crate::node::user_tag(&ctx.tag, &uuid_str);
-        let bucket = ctx.bucket_for(&uuid_str).await;
-        let extra = prefix[header_len..].to_vec();
         if vision {
             let prefixed = crate::transport::PrefixedStream::new(extra, read_half);
             let unpadded = crate::vision::VisionUnpadReader::new(prefixed, req.uuid);
@@ -889,6 +927,72 @@ mod tests {
         buf[17] = 0;
         buf.push(9); // unknown command
         assert!(parse_vless_request(&buf).is_err());
+    }
+
+    /// Regression (production, node 22): a mux client's stream must
+    /// parse as command Mux with the header ending at the command
+    /// byte. Bytes below are a real xray-core 25.x mux stream start
+    /// captured on the wire: after command 3 comes the first mux
+    /// frame (`[len=20][session 1][New][opt 1][net 1][port 80]
+    /// [domain example.com]`). The old parser read the frame length
+    /// as the port and the session id's high byte (0) as the address
+    /// type -> "address: unknown type 0" for every mux connection.
+    #[test]
+    fn vless_mux_header_ends_at_command_byte() {
+        let mut buf = vec![0u8];
+        buf.extend_from_slice(&[
+            0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55,
+        ]);
+        buf.push(0); // addons len
+        buf.push(3); // Mux
+        buf.extend_from_slice(&[
+            0x00, 0x14, // mux frame length 20
+            0x00, 0x01, // session 1
+            0x01, 0x01, // New, has-target
+            0x01, // network TCP
+            0x00, 0x50, // port 80
+            0x02, 0x0b, // domain, len 11
+        ]);
+        buf.extend_from_slice(b"example.com");
+        let req = parse_vless_request(&buf).unwrap();
+        assert_eq!(req.command, VlessCommand::Mux);
+        assert_eq!(req.header_len, 19);
+        // Every strict prefix must fail as "truncated"/"too short"
+        // (so the first-packet reader keeps reading) — never as a
+        // fatal parse error.
+        for n in 0..19 {
+            let err = parse_vless_request(&buf[..n]).unwrap_err();
+            assert!(
+                crate::fallback::is_truncated(&err),
+                "prefix {n} gave non-truncation error: {err}"
+            );
+        }
+    }
+
+    /// VLESS UDP header (command 2) parses with port + address, and
+    /// every strict prefix reports truncation, not a fatal error.
+    #[test]
+    fn vless_udp_header_parses_and_prefixes_are_truncation() {
+        let mut buf = vec![0u8];
+        buf.extend_from_slice(&[0x11; 16]);
+        buf.push(0); // addons len
+        buf.push(2); // UDP
+        buf.extend_from_slice(&53u16.to_be_bytes());
+        buf.push(1); // ipv4
+        buf.extend_from_slice(&[8, 8, 8, 8]);
+        let req = parse_vless_request(&buf).unwrap();
+        assert_eq!(req.command, VlessCommand::Udp);
+        assert_eq!(req.port, 53);
+        assert_eq!(req.address, Address::Ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+        assert_eq!(req.header_len, buf.len());
+        for n in 0..buf.len() {
+            let err = parse_vless_request(&buf[..n]).unwrap_err();
+            assert!(
+                crate::fallback::is_truncated(&err),
+                "prefix {n} gave non-truncation error: {err}"
+            );
+        }
     }
 
     #[test]

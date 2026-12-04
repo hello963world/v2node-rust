@@ -114,7 +114,10 @@ v2node (binary, tokio multi-thread)
 **VLESS wire format (researched):** request = version (1B, 0) +
 UUID (16B) + addons (1B len + bytes) + command (1B: 1=TCP, 2=UDP,
 3=Mux) + port (2B) + address type (1B) + address + (optional
-first-packet length). Response = version (1B) + addons. No
+first-packet length). EXCEPTION (proven on the wire, Dec 2026):
+for command 3 (Mux) there is NO port/address — the mux.cool
+frames follow the command byte directly. Response = version
+(1B) + addons. No
 encryption of its own — security comes from the outer TLS/REALITY
 layer; VLESS must never run bare on a public port. XTLS Vision:
 after recognising inner TLS traffic, switch to a direct-copy path
@@ -438,6 +441,39 @@ body key (`server.go EncodeResponseBody`).
   (id + uuid only, null limits). `cargo test`: **158 lib
   tests (2 new) + 7 mock-panel interop tests pass,
   5 ignored**.
+- **VLESS Mux + UDP — done** (found live on node 22, Dec 4
+  2026): the node was live and a plain xray client passed, but
+  the user's real app connected with NO traffic flowing. Debug
+  logs showed a constant stream of `address: unknown type 0`.
+  Root cause, proven by capturing xray-core 25.x on the wire
+  against a dumb WS server: for command 3 (Mux), xray writes NO
+  port/address after the command byte — the mux.cool frames
+  begin immediately. The parser read the first frame's length
+  as the port (20) and the session id's high byte (0x00) as the
+  address type, so EVERY mux connection died in the parser.
+  Fixes: (1) `parse_vless_request` ends the header at the
+  command byte for Mux; (2) full mux.cool v1 server in
+  `mux.rs` (New/Keep/End/KeepAlive frames, TCP + UDP sessions,
+  per-user traffic counting and limiter, fragmented frame
+  delivery reassembled with `read_exact`); (3) VLESS UDP
+  (command 2) implemented in `udp::relay_vless_udp_stream` —
+  `[len:u16be][packet]` records both ways to the header's
+  single target, the way real apps route DNS; (4) the WS 101
+  response now echoes `Sec-WebSocket-Protocol` when the client
+  offered one (early-data `?ed=` clients expect the selection,
+  as xray's own server sends). Verified live locally: xray
+  with `mux.enabled` passes 3/3 requests through the node with
+  zero parse errors (previously 100% failure), plain xray and
+  sing-box still pass, a hand-rolled fragmented-header client
+  passes, and command 2 is accepted (framed echo verified in
+  an `#[ignore]`d interop test — the sandbox blackholes UDP
+  `send_to`, so the UDP data path itself is exercised only
+  where UDP is permitted). Header reassembly audit: Trojan
+  shares the same first-packet reader and classifies all
+  partial headers as truncation; VMess/Shadowsocks/AnyTLS read
+  with `read_exact` loops and are fragmentation-safe by
+  construction. `cargo test`: **164 lib tests (6 new) + 8
+  mock-panel interop tests pass, 6 ignored**.
 - **SNI fallback routing (xray `fallbacks`) — done** (Phase 1 of
   the `rust-rewrite` follow-ups): 3-level SNI/ALPN/path match,
   panel `fallbacks` array or `tls_settings.dest` catch-all,

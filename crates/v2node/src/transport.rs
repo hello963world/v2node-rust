@@ -762,8 +762,12 @@ mod ws {
             .to_string();
         // Early data: xray puts the first packet (base64url) in
         // Sec-WebSocket-Protocol when the path carries `?ed=<n>`.
+        // The 101 response must select the subprotocol back (xray's
+        // own server does), or some clients refuse to proceed.
         let mut early_data = Vec::new();
+        let mut subprotocol: Option<String> = None;
         if let Some(proto) = head.header("sec-websocket-protocol") {
+            subprotocol = Some(proto.trim().to_string());
             if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(proto.trim())
             {
                 early_data = bytes;
@@ -776,9 +780,13 @@ mod ws {
         let mut stream = reader.into_inner();
         {
             use tokio::io::AsyncWriteExt;
-            let response = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            let mut response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
             );
+            if let Some(proto) = &subprotocol {
+                response.push_str(&format!("Sec-WebSocket-Protocol: {proto}\r\n"));
+            }
+            response.push_str("\r\n");
             stream.write_all(response.as_bytes()).await?;
             stream.flush().await?;
         }
