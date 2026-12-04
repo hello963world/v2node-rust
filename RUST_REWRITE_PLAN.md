@@ -400,6 +400,21 @@ body key (`server.go EncodeResponseBody`).
   permitted); `cargo clippy --all-targets`: clean; `cargo fmt`:
   clean; benchmarks in `BENCHMARKS.md` (criterion: relay
   5.22 GiB/s unthrottled, ~98 Mbps throttled at 100 Mbps).
+- **Controller-failure reload backoff — done** (found by the
+  first live-panel test, Dec 4 2026): when a node controller
+  exited with an error (panel unreachable from the sandbox),
+  the supervision loop in `main.rs` reloaded it immediately —
+  hundreds of restarts in 35 s (~150 ms apart, 684 log lines),
+  spamming logs and ready to hammer the panel on recovery.
+  Failed runs now back off exponentially before reloading
+  (`supervisor::ReloadBackoff`: 5 s, doubling, 60 s cap; a run
+  that stayed up ≥ one sync interval — 60 s, the panel default
+  — resets the streak). The wait is interruptible: a shutdown
+  signal still exits at once, and a config-watch change
+  reloads immediately (clean reloads are never delayed).
+  Deliberate divergence from Go, which restarted instantly.
+  `cargo test`: **156 lib tests (6 new backoff unit tests) +
+  7 mock-panel interop tests pass, 5 ignored**.
 - **SNI fallback routing (xray `fallbacks`) — done** (Phase 1 of
   the `rust-rewrite` follow-ups): 3-level SNI/ALPN/path match,
   panel `fallbacks` array or `tls_settings.dest` catch-all,
