@@ -91,10 +91,13 @@ const DEST_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 #[serde(default)]
 pub struct FallbackConfig {
     /// SNI to match (empty = any).
+    #[serde(deserialize_with = "crate::panel::de_null_string")]
     pub name: String,
     /// Negotiated ALPN to match (empty = any).
+    #[serde(deserialize_with = "crate::panel::de_null_string")]
     pub alpn: String,
     /// HTTP path to match (empty = any, must start with `/`).
+    #[serde(deserialize_with = "crate::panel::de_null_string")]
     pub path: String,
     /// Destination: `"host:port"`, `"80"`, or `80`.
     pub dest: serde_json::Value,
