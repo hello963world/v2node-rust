@@ -29,9 +29,29 @@
 //!     TCP only; UDP, Mux, legacy MD5 auth and non-chunked bodies
 //!     return explicit errors.
 //!
+//!   * **Shadowsocks** — classic AEAD (2017) and AEAD-2022 (SIP022)
+//!     TCP inbounds (see `shadowsocks.rs`): per-user password =
+//!     UUID (classic) or `uuid[:key_len]` PSK (2022), EIH
+//!     multi-user auth for 2022 AES, salt replay cache, chunked
+//!     AEAD relay through the same `relay()`.
+//!
+//!   * **UDP relay** — see `udp.rs`: VLESS UDP (project framing:
+//!     first datagram carries the VLESS header), Shadowsocks UDP
+//!     (classic per-packet AEAD and 2022 sessions), 60 s idle
+//!     sessions, per-user traffic counting.
+//!
+//!   * **AnyTLS** — see `anytls.rs`: v1+v2 session protocol over
+//!     TLS (SHA-256(uuid) auth, 7-byte frames, multi-stream relay).
+//!
+//!   * **Transports** — see `transport.rs`: WebSocket, gRPC,
+//!     XHTTP/SplitHTTP and HTTPUpgrade wrap the protocol stream.
+//!   * **REALITY** — see `reality.rs`: ClientHello inspection,
+//!     short_id verification, X25519 auth, dest fallback.
+//!   * **XTLS Vision** — see `vision.rs`: flow agreement checks
+//!     and the padding unpadder for VLESS over TLS/REALITY.
+//!
 //! NOT yet implemented (honest stubs — see RUST_REWRITE_PLAN.md):
-//! Shadowsocks, Hysteria2, TUIC, AnyTLS, REALITY, XTLS Vision,
-//! UDP relay, WebSocket/gRPC/XHTTP transports.
+//! Hysteria2, TUIC.
 
 use crate::error::Error;
 use crate::limiter::TokenBucket;
@@ -336,6 +356,19 @@ pub struct InboundCtx {
     pub tag: String,
     /// VMess AuthID / session replay state (see `vmess.rs`).
     pub vmess_replay: Arc<std::sync::Mutex<crate::vmess::VmessReplay>>,
+    /// Shadowsocks node crypto config (cipher + `server_key`),
+    /// `Some` for `shadowsocks` nodes, `None` otherwise.
+    pub shadowsocks: Option<Arc<crate::shadowsocks::ShadowsocksConfig>>,
+    /// VLESS flow from the panel node (e.g. `"xtls-rprx-vision"`),
+    /// empty when the node has no flow configured.
+    pub flow: String,
+    /// True when the inbound is TLS- or REALITY-secured (Vision
+    /// requires this; see `VlessHandler`).
+    pub is_tls: bool,
+    /// Transport network from the panel node (`"tcp"`, `"ws"`,
+    /// `"grpc"`, `"httpupgrade"`, `"splithttp"` / `"xhttp"`).
+    /// Vision only works over raw `"tcp"`.
+    pub network: String,
 }
 
 impl InboundCtx {
@@ -361,11 +394,13 @@ pub trait InboundHandler: Send + Sync {
 }
 
 /// Static dispatch over all protocol handlers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Handler {
     Vless(VlessHandler),
     Trojan(TrojanHandler),
     Vmess(crate::vmess::VmessHandler),
+    Shadowsocks(crate::shadowsocks::ShadowsocksHandler),
+    AnyTls(crate::anytls::AnyTlsHandler),
 }
 
 impl Handler {
@@ -377,6 +412,8 @@ impl Handler {
             Handler::Vless(h) => h.handle(stream, ctx).await,
             Handler::Trojan(h) => h.handle(stream, ctx).await,
             Handler::Vmess(h) => h.handle(stream, ctx).await,
+            Handler::Shadowsocks(h) => h.handle(stream, ctx).await,
+            Handler::AnyTls(h) => h.handle(stream, ctx).await,
         }
     }
 }
@@ -399,7 +436,12 @@ impl VlessHandler {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-    let mut reader = BufReader::new(stream);
+    // Split up front: the read half is parsed with a BufReader and
+    // the write half takes the response header. The halves are
+    // re-joined (via `SplitStream`) for the relay — and, for
+    // Vision, the read half is wrapped in the unpadder first.
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
     // Read the header field by field (exact reads: TCP may split it).
     let mut head = [0u8; 18];
     reader.read_exact(&mut head).await?;
@@ -411,6 +453,9 @@ impl VlessHandler {
     let addons_len = head[17] as usize;
     let mut addons = vec![0u8; addons_len];
     reader.read_exact(&mut addons).await?;
+    // The addons carry the client's flow (protobuf `Addons{Flow}`);
+    // empty for non-Vision clients.
+    let client_flow = crate::vision::parse_addons_flow(&addons)?;
     let mut cmd = [0u8; 1];
     reader.read_exact(&mut cmd).await?;
     let command = match cmd[0] {
@@ -451,22 +496,59 @@ impl VlessHandler {
     if command != VlessCommand::Tcp {
         return Err(Error::Proxy("vless: only TCP is implemented (no UDP/Mux yet)".into()));
     }
+    // XTLS Vision: the node flow and the client flow must agree,
+    // and Vision only works over raw TCP under TLS/REALITY (xray:
+    // "XTLS only supports TLS and REALITY directly for now").
+    let node_vision = crate::vision::is_vision_flow(&ctx.flow);
+    let client_vision = crate::vision::is_vision_flow(&client_flow);
+    if node_vision && !client_vision {
+        return Err(Error::Proxy(
+            "vless: node requires xtls-rprx-vision but the client did not request it".into(),
+        ));
+    }
+    if client_vision && !node_vision {
+        return Err(Error::Proxy(
+            "vless: client requested xtls-rprx-vision but the node has no flow configured".into(),
+        ));
+    }
+    let vision = node_vision && client_vision;
+    if vision {
+        if !ctx.is_tls {
+            return Err(Error::Proxy(
+                "vless: xtls-rprx-vision requires TLS or REALITY".into(),
+            ));
+        }
+        if ctx.network != "tcp" {
+            return Err(Error::Proxy(format!(
+                "vless: xtls-rprx-vision requires raw TCP, not {}",
+                ctx.network
+            )));
+        }
+    }
     let addr = address.resolve(port).await?;
     let mut upstream = TcpStream::connect(addr).await?;
-    // Bytes already buffered past the header belong to the first data
-    // packet — replay them to the upstream.
-    let extra = reader.buffer().to_vec();
-    if !extra.is_empty() {
-        upstream.write_all(&extra).await?;
-    }
-    let mut stream = reader.into_inner();
-    stream.write_all(&vless_response_header()).await?;
+    write_half.write_all(&vless_response_header()).await?;
     let key = crate::node::user_tag(&ctx.tag, &uuid_str);
     let bucket = ctx.bucket_for(&uuid_str).await;
-    // `reader` (BufReader) is dropped here; its buffer was already
-    // drained into `extra` above, so no data is lost. The inner
-    // stream is what we relay.
-    relay(stream, upstream, &key, &ctx.traffic, bucket).await;
+    // Bytes already buffered past the header belong to the first
+    // data packet. Vision clients pad that packet (UUID prefix +
+    // length-prefixed blocks); the unpadder strips the padding
+    // before the bytes reach the upstream, so the relay itself is
+    // the same direct copy as for plain VLESS. Non-Vision clients
+    // send raw bytes, replayed as-is.
+    let extra = reader.buffer().to_vec();
+    if vision {
+        let prefixed = crate::transport::PrefixedStream::new(extra, reader.into_inner());
+        let unpadded = crate::vision::VisionUnpadReader::new(prefixed, uuid);
+        let client = crate::transport::SplitStream::new(unpadded, write_half);
+        relay(client, upstream, &key, &ctx.traffic, bucket).await;
+    } else {
+        if !extra.is_empty() {
+            upstream.write_all(&extra).await?;
+        }
+        let client = crate::transport::SplitStream::new(reader.into_inner(), write_half);
+        relay(client, upstream, &key, &ctx.traffic, bucket).await;
+    }
     Ok(())
     }
 }
@@ -567,92 +649,126 @@ pub struct Inbound {
     pub port: u16,
 }
 
-/// Start serving all inbounds. Currently supports `vless`,
-/// `trojan` and `vmess` (plain TCP; TLS wrapping is done by the
-/// caller when the node has TLS configured). Other protocols return
-/// an error naming the missing implementation.
-pub async fn serve(_inbounds: Vec<Inbound>) -> Result<(), Error> {
-    Err(Error::Proxy(
-        "proxy core: use serve_inbound() per node (Phase 3 — see RUST_REWRITE_PLAN.md)".to_string(),
-    ))
+/// How an inbound secures its connections before the transport
+/// layer sees them.
+#[derive(Clone)]
+pub enum Security {
+    /// Plain TCP.
+    Plain,
+    /// rustls-terminated TLS (the acceptor already carries the
+    /// right ALPN for the transport, e.g. `h2` for gRPC).
+    Tls(TlsAcceptor),
+    /// REALITY (see `reality.rs`): the ClientHello is inspected,
+    /// verified clients get a TLS handshake, everyone else is
+    /// relayed to the decoy dest inside `reality::accept`.
+    Reality(Arc<crate::reality::RealityConfig>),
 }
 
-/// Serve a single inbound on `listen` for the given protocol.
-/// Spawns one task per connection; runs until the listener errors.
-pub async fn serve_inbound(
+/// Pick the protocol handler for an inbound, once at bind time.
+fn handler_for(protocol: &str, ctx: &Arc<InboundCtx>) -> Result<Handler, Error> {
+    match protocol {
+        "vless" => Ok(Handler::Vless(VlessHandler)),
+        "trojan" => Ok(Handler::Trojan(TrojanHandler)),
+        "vmess" => Ok(Handler::Vmess(crate::vmess::VmessHandler)),
+        // Shadowsocks over TLS is not a thing (SS has its own
+        // encryption and Go forces Security=0 for it), but the
+        // handler is transport-agnostic, so it works if asked.
+        "shadowsocks" => Ok(Handler::Shadowsocks(
+            crate::shadowsocks::ShadowsocksHandler::from_ctx(ctx)?,
+        )),
+        "anytls" => Ok(Handler::AnyTls(crate::anytls::AnyTlsHandler)),
+        other => Err(Error::Proxy(format!(
+            "protocol {other} is not implemented yet (Phase 3 — see RUST_REWRITE_PLAN.md)"
+        ))),
+    }
+}
+
+/// Serve one inbound: accept TCP, apply the security layer
+/// (plain / TLS / REALITY), then run the transport
+/// (WS/gRPC/XHTTP/raw TCP) and hand the resulting stream to the
+/// protocol handler. Spawns one task per connection; runs until
+/// the listener errors.
+///
+/// A failed TLS handshake drops the connection — never a panic,
+/// and never a fallback to plain TCP: a client that cannot
+/// complete TLS must not get the protocol in the clear. (REALITY
+/// is the exception: its *own* fallback to `dest` is the point.)
+pub async fn serve(
     protocol: &str,
     listener: TcpListener,
     ctx: Arc<InboundCtx>,
+    transport: Arc<crate::transport::Transport>,
+    security: Security,
 ) -> Result<(), Error> {
-    // Static dispatch: the handler is chosen once at bind time.
-    let handler = match protocol {
-        "vless" => Handler::Vless(VlessHandler),
-        "trojan" => Handler::Trojan(TrojanHandler),
-        "vmess" => Handler::Vmess(crate::vmess::VmessHandler),
-        other => {
-            return Err(Error::Proxy(format!(
-                "protocol {other} is not implemented yet (Phase 3 — see RUST_REWRITE_PLAN.md)"
-            )));
-        }
-    };
+    let handler = handler_for(protocol, &ctx)?;
     let proto = protocol.to_string();
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
         let ctx = Arc::clone(&ctx);
+        let transport = Arc::clone(&transport);
         let proto = proto.clone();
+        let security = security.clone();
+        // `Handler` is `Clone` (not `Copy` — the Shadowsocks
+        // variant holds an `Arc`); one clone per connection.
+        let handler = handler.clone();
         tokio::spawn(async move {
-            if let Err(e) = handler.handle(stream, ctx).await {
+            let result = match security {
+                Security::Plain => transport.serve_stream(stream, ctx, handler).await,
+                Security::Tls(acceptor) => {
+                    let tls_stream = match acceptor.accept(stream).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::debug!(error = %e, peer = %peer, protocol = %proto, "TLS handshake failed");
+                            return;
+                        }
+                    };
+                    transport.serve_stream(tls_stream, ctx, handler).await
+                }
+                Security::Reality(cfg) => {
+                    match crate::reality::accept(stream, &cfg).await {
+                        Ok(crate::reality::RealityAccept::Proxied(tls_stream)) => {
+                            transport.serve_stream(*tls_stream, ctx, handler).await
+                        }
+                        Ok(crate::reality::RealityAccept::Fallback) => Ok(()),
+                        Err(e) => {
+                            tracing::debug!(error = %e, peer = %peer, protocol = %proto, "REALITY accept failed");
+                            return;
+                        }
+                    }
+                }
+            };
+            if let Err(e) = result {
                 tracing::debug!(error = %e, protocol = %proto, "connection failed");
             }
         });
     }
 }
 
+/// Serve a single plain-TCP inbound on `listen` for the given
+/// protocol. Thin wrapper over `serve()` (transport = raw TCP,
+/// security = plain). Spawns one task per connection; runs until
+/// the listener errors.
+pub async fn serve_inbound(
+    protocol: &str,
+    listener: TcpListener,
+    ctx: Arc<InboundCtx>,
+) -> Result<(), Error> {
+    let transport = Arc::new(crate::transport::Transport::from_node("tcp", None));
+    serve(protocol, listener, ctx, transport, Security::Plain).await
+}
+
 /// Serve a single TLS inbound: accept TCP, run the TLS handshake,
 /// then dispatch the decrypted stream to the same protocol handler
-/// as the plain inbound. The `Handler` enum is generic over
-/// `AsyncRead + AsyncWrite`, and `tokio_rustls::server::TlsStream`
-/// implements both, so no handler changes are needed.
-///
-/// A failed handshake is logged (debug) and the connection dropped
-/// — never a panic, and never a fallback to plain TCP: a client
-/// that cannot complete TLS must not get the protocol in the clear.
-/// Runs until the listener errors.
+/// as the plain inbound. Thin wrapper over `serve()` (transport =
+/// raw TCP, security = TLS).
 pub async fn serve_tls_inbound(
     protocol: &str,
     listener: TcpListener,
     acceptor: TlsAcceptor,
     ctx: Arc<InboundCtx>,
 ) -> Result<(), Error> {
-    let handler = match protocol {
-        "vless" => Handler::Vless(VlessHandler),
-        "trojan" => Handler::Trojan(TrojanHandler),
-        "vmess" => Handler::Vmess(crate::vmess::VmessHandler),
-        other => {
-            return Err(Error::Proxy(format!(
-                "protocol {other} is not implemented yet (Phase 3 — see RUST_REWRITE_PLAN.md)"
-            )));
-        }
-    };
-    let proto = protocol.to_string();
-    loop {
-        let (stream, peer) = listener.accept().await?;
-        let acceptor = acceptor.clone();
-        let ctx = Arc::clone(&ctx);
-        let proto = proto.clone();
-        tokio::spawn(async move {
-            let tls_stream = match acceptor.accept(stream).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::debug!(error = %e, peer = %peer, protocol = %proto, "TLS handshake failed");
-                    return;
-                }
-            };
-            if let Err(e) = handler.handle(tls_stream, ctx).await {
-                tracing::debug!(error = %e, protocol = %proto, "connection failed");
-            }
-        });
-    }
+    let transport = Arc::new(crate::transport::Transport::from_node("tcp", None));
+    serve(protocol, listener, ctx, transport, Security::Tls(acceptor)).await
 }
 
 #[cfg(test)]
@@ -828,6 +944,10 @@ mod tests {
             limiters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             tag: "test".to_string(),
             vmess_replay: Arc::new(std::sync::Mutex::new(crate::vmess::VmessReplay::default())),
+            shadowsocks: None,
+            flow: String::new(),
+            is_tls: false,
+            network: "tcp".to_string(),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

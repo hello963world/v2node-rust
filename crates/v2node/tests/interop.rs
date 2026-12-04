@@ -1,0 +1,464 @@
+//! Integration tests: the real `NodeController` against a mock
+//! panel, and real protocol clients (VLESS / VMess / Trojan)
+//! against the real inbound.
+//!
+//! Coverage (see PHASE_OPS.md for what is NOT covered):
+//! * mock panel serves `/api/v2/server/config` (VLESS node),
+//!   `/api/v1/server/UniProxy/user` (msgpack AND JSON variants),
+//!   `/alivelist`, and accepts push/alive POSTs;
+//! * the controller syncs users, serves VLESS/VMess/Trojan, and
+//!   reports traffic on the push interval;
+//! * ETag 304 handling: the second monitor pass gets 304s and the
+//!   controller keeps running instead of reloading;
+//! * TLS node (`cert_mode: "self"`): the node generates a
+//!   self-signed cert and serves VLESS over TLS.
+//!
+//! No real panel, no real xray clients, no real credentials: the
+//! mock panel uses the fake token `fake-test-token` only.
+
+#[path = "common/mod.rs"]
+mod common;
+
+use common::{free_port, start_echo_server, test_users, MockPanel, TEST_UUID};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use v2node::config::NodeConfig;
+use v2node::node::NodeController;
+use v2node::proxy::Address;
+use v2node::vmess;
+
+const FAKE_TOKEN: &str = "fake-test-token";
+
+fn node_config(api_host: &str) -> NodeConfig {
+    NodeConfig {
+        api_host: api_host.to_string(),
+        node_id: 1,
+        api_key: FAKE_TOKEN.to_string(),
+        timeout: 5,
+        retry_count: Some(0),
+    }
+}
+
+fn uuid_bytes() -> [u8; 16] {
+    *uuid::Uuid::parse_str(TEST_UUID).unwrap().as_bytes()
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// VLESS client: header + `payload` to `127.0.0.1:echo_port` via
+/// the inbound at `inbound_port`; returns what the echo server
+/// sent back.
+async fn vless_echo(inbound_port: u16, echo_port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    let mut req = Vec::new();
+    req.push(0u8); // version
+    req.extend_from_slice(&uuid_bytes());
+    req.push(0u8); // addons length
+    req.push(1u8); // TCP
+    req.extend_from_slice(&echo_port.to_be_bytes());
+    req.push(1u8); // IPv4
+    req.extend_from_slice(&[127, 0, 0, 1]);
+    stream.write_all(&req).await.unwrap();
+    // 2-byte VLESS response header.
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0, 0], "unexpected VLESS response header");
+    stream.write_all(payload).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut out = vec![0u8; payload.len()];
+    stream.read_exact(&mut out).await.unwrap();
+    out
+}
+
+/// VMess client (AEAD, chunk-stream, AES-128-GCM): header +
+/// one chunk to the echo server; returns the echoed chunk.
+async fn vmess_echo(inbound_port: u16, echo_port: u16, payload: &[u8]) -> Vec<u8> {
+    let uuid = uuid_bytes();
+    let ck = vmess::cmd_key(&uuid);
+    let auth_id = vmess::create_auth_id(&ck, now_secs(), [1, 2, 3, 4]);
+    let body_key = [0x42u8; 16];
+    let body_iv = [0x24u8; 16];
+    let plain = vmess::build_plain_header(
+        &body_iv,
+        &body_key,
+        0,    // response header
+        0x01, // OPT_CHUNK_STREAM
+        vmess::VmessSecurity::Aes128Gcm,
+        1, // CMD_TCP
+        echo_port,
+        &Address::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+        &[],
+    );
+    let sealed = vmess::seal_request_header(&ck, &plain, &auth_id, &[0x77u8; 8]);
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    wr.write_all(&sealed).await.unwrap();
+    wr.flush().await.unwrap();
+    // 38-byte sealed response header.
+    let mut resp = [0u8; 38];
+    rd.read_exact(&mut resp).await.unwrap();
+    let resp_header = vmess::open_response_header(&body_key, &body_iv, &resp).unwrap();
+    assert_eq!(resp_header, 0);
+    // Client -> server chunks use (body_key, body_iv, len key
+    // source = body_key); server -> client chunks use the
+    // response body key/IV (see vmess_relay).
+    let mut writer = vmess::ChunkWriter::new(
+        &mut wr,
+        vmess::VmessSecurity::Aes128Gcm,
+        &body_key,
+        &body_iv,
+        &body_key,
+        0x01,
+    )
+    .unwrap();
+    writer.write_chunk(payload).await.unwrap();
+    writer.flush().await.unwrap();
+    let (resp_key, resp_iv) = vmess::response_body_key_iv(&body_key, &body_iv);
+    let mut reader = vmess::ChunkReader::new(
+        &mut rd,
+        vmess::VmessSecurity::Aes128Gcm,
+        &resp_key,
+        &resp_iv,
+        &body_key,
+        0x01,
+    )
+    .unwrap();
+    let chunk = reader.next_chunk().await.unwrap().expect("echo chunk");
+    assert_eq!(chunk, payload);
+    chunk
+}
+
+/// Trojan client: SHA-224 hex of the UUID + CRLF + CONNECT +
+/// address; returns the echo.
+async fn trojan_echo(inbound_port: u16, echo_port: u16, payload: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let digest = sha2::Sha224::digest(TEST_UUID.as_bytes());
+    let password_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    let mut req = Vec::new();
+    req.extend_from_slice(password_hex.as_bytes());
+    req.extend_from_slice(b"\r\n");
+    req.push(1u8); // CONNECT
+    req.push(1u8); // IPv4
+    req.extend_from_slice(&[127, 0, 0, 1]);
+    req.extend_from_slice(&echo_port.to_be_bytes());
+    req.extend_from_slice(b"\r\n");
+    stream.write_all(&req).await.unwrap();
+    stream.write_all(payload).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut out = vec![0u8; payload.len()];
+    stream.read_exact(&mut out).await.unwrap();
+    out
+}
+
+async fn start_node(panel: &MockPanel) -> tokio::task::JoinHandle<v2node::Result<()>> {
+    let controller = NodeController::new(node_config(&panel.base_url)).unwrap();
+    tokio::spawn(async move { controller.run().await })
+}
+
+#[tokio::test]
+async fn node_syncs_and_reports_traffic_vless() {
+    let echo_port = start_echo_server().await;
+    let inbound_port = free_port().await;
+    let panel = MockPanel::start(
+        MockPanel::node_config_json("vless", inbound_port),
+        test_users(),
+    )
+    .await;
+    let handle = start_node(&panel).await;
+
+    // Sync: config + user list fetched (msgpack), alivelist fetched.
+    assert!(
+        panel
+            .wait_for("GET", "/api/v2/server/config", Duration::from_secs(10))
+            .await,
+        "node never fetched config"
+    );
+    assert!(
+        panel
+            .wait_for(
+                "GET",
+                "/api/v1/server/UniProxy/user",
+                Duration::from_secs(10)
+            )
+            .await,
+        "node never fetched users"
+    );
+    assert!(
+        panel
+            .wait_for(
+                "GET",
+                "/api/v1/server/UniProxy/alivelist",
+                Duration::from_secs(10)
+            )
+            .await,
+        "node never fetched alivelist"
+    );
+    // Auth is query-string only; the fake token must be sent.
+    let cfg_reqs = panel.requests_matching("GET", "/api/v2/server/config");
+    assert!(
+        cfg_reqs[0].query.contains("node_type=v2node")
+            && cfg_reqs[0].query.contains("node_id=1")
+            && cfg_reqs[0].query.contains(&format!("token={FAKE_TOKEN}")),
+        "auth query missing: {}",
+        cfg_reqs[0].query
+    );
+    // The user request asked for msgpack.
+    let user_reqs = panel.requests_matching("GET", "/api/v1/server/UniProxy/user");
+    assert_eq!(
+        user_reqs[0]
+            .headers
+            .get("x-response-format")
+            .map(|s| s.as_str()),
+        Some("msgpack")
+    );
+
+    // Give the inbound a moment to bind, then speak VLESS.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let echoed = vless_echo(inbound_port, echo_port, b"hello-vless").await;
+    assert_eq!(echoed, b"hello-vless");
+
+    // Traffic report: the next push tick (2 s interval) must POST
+    // uid 1 with upload+download bytes for the 11-byte echo.
+    let reported = panel
+        .wait_until(Duration::from_secs(15), |reqs| {
+            reqs.iter()
+                .filter(|r| r.method == "POST" && r.path == "/api/v1/server/UniProxy/push")
+                .any(|r| {
+                    let v = r.body_json();
+                    let entry = v.get("1").and_then(|e| e.as_array());
+                    match entry {
+                        Some(a) => a.iter().filter_map(|n| n.as_i64()).sum::<i64>() >= 22,
+                        None => false,
+                    }
+                })
+        })
+        .await;
+    assert!(reported, "no traffic push for uid 1 within 15 s");
+
+    // ETag 304s: after two pull intervals the config was fetched
+    // again, but the controller did NOT reload (still running).
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        panel.count("GET", "/api/v2/server/config") >= 2,
+        "monitor never re-fetched config"
+    );
+    assert!(
+        !handle.is_finished(),
+        "controller reloaded on 304 (must not)"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn node_syncs_with_json_user_list() {
+    let inbound_port = free_port().await;
+    let panel = MockPanel::start_with_format(
+        MockPanel::node_config_json("vless", inbound_port),
+        test_users(),
+        false, // JSON, not msgpack
+    )
+    .await;
+    let handle = start_node(&panel).await;
+    assert!(
+        panel
+            .wait_for(
+                "GET",
+                "/api/v1/server/UniProxy/user",
+                Duration::from_secs(10)
+            )
+            .await,
+        "node never fetched users (JSON)"
+    );
+    // Inbound is up: a VLESS connection with an unknown UUID must
+    // fail (proves the user list was applied, not just fetched).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let echo_port = start_echo_server().await;
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    let mut req = Vec::new();
+    req.push(0u8);
+    req.extend_from_slice(&[0u8; 16]); // unknown UUID
+    req.push(0u8);
+    req.push(1u8);
+    req.extend_from_slice(&echo_port.to_be_bytes());
+    req.push(1u8);
+    req.extend_from_slice(&[127, 0, 0, 1]);
+    stream.write_all(&req).await.unwrap();
+    // The server drops the connection without a response header.
+    let mut buf = [0u8; 2];
+    assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn vmess_and_trojan_echo_through_node() {
+    let echo_port = start_echo_server().await;
+    let inbound_port = free_port().await;
+    // One node serves one protocol; run two nodes (two mock
+    // panels) on different inbound ports.
+    let vmess_panel = MockPanel::start(
+        MockPanel::node_config_json("vmess", inbound_port),
+        test_users(),
+    )
+    .await;
+    let trojan_port = free_port().await;
+    let trojan_panel = MockPanel::start(
+        MockPanel::node_config_json("trojan", trojan_port),
+        test_users(),
+    )
+    .await;
+    let vmess_handle = start_node(&vmess_panel).await;
+    let trojan_handle = start_node(&trojan_panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let echoed = vmess_echo(inbound_port, echo_port, b"hello-vmess").await;
+    assert_eq!(echoed, b"hello-vmess");
+    let echoed = trojan_echo(trojan_port, echo_port, b"hello-trojan").await;
+    assert_eq!(echoed, b"hello-trojan");
+
+    vmess_handle.abort();
+    trojan_handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// TLS node with a self-signed cert (cert_mode: "self")
+// ---------------------------------------------------------------------------
+
+/// Test-only TLS client verifier: accepts any server certificate.
+/// The cert is self-signed and freshly generated by the node, so
+/// there is nothing to chain to — the point of the test is the
+/// handshake + VLESS exchange, not trust.
+#[derive(Debug)]
+struct AcceptAnyCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::ED25519,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+        ]
+    }
+}
+
+#[tokio::test]
+async fn tls_node_self_signed_vless() {
+    let echo_port = start_echo_server().await;
+    let inbound_port = free_port().await;
+    let dir = std::env::temp_dir().join(format!("v2node-interop-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_file = dir.join("vless1.cer");
+    let key_file = dir.join("vless1.key");
+    let config = serde_json::json!({
+        "protocol": "vless",
+        "listen_ip": "127.0.0.1",
+        "server_port": inbound_port,
+        "routes": [],
+        "base_config": {
+            "push_interval": 60,
+            "pull_interval": 60,
+            "device_online_min_traffic": 0,
+            "node_report_min_traffic": 0
+        },
+        "tls": 1,
+        "tls_settings": {
+            "server_name": "test.local",
+            "cert_mode": "self",
+            "cert_file": cert_file.to_str().unwrap(),
+            "key_file": key_file.to_str().unwrap()
+        },
+        "network": "tcp"
+    })
+    .to_string();
+    let panel = MockPanel::start(config, test_users()).await;
+    let handle = start_node(&panel).await;
+    assert!(
+        panel
+            .wait_for(
+                "GET",
+                "/api/v1/server/UniProxy/user",
+                Duration::from_secs(10)
+            )
+            .await,
+        "TLS node never synced users"
+    );
+    assert!(cert_file.exists(), "self-signed cert was not generated");
+    assert!(key_file.exists(), "self-signed key was not generated");
+
+    // TLS VLESS client with the accept-any verifier.
+    let tls_config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+    let server_name = rustls::pki_types::ServerName::try_from("test.local").unwrap();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    let mut stream = connector.connect(server_name, tcp).await.unwrap();
+    let mut req = Vec::new();
+    req.push(0u8);
+    req.extend_from_slice(&uuid_bytes());
+    req.push(0u8);
+    req.push(1u8);
+    req.extend_from_slice(&echo_port.to_be_bytes());
+    req.push(1u8);
+    req.extend_from_slice(&[127, 0, 0, 1]);
+    stream.write_all(&req).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0, 0]);
+    stream.write_all(b"hello-tls").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut out = vec![0u8; 9];
+    stream.read_exact(&mut out).await.unwrap();
+    assert_eq!(out, b"hello-tls");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

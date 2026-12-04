@@ -12,13 +12,35 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = "1"
+bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+h2 = { version = "0.4", features = ["stream"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
+notify = "9"
+pprof = { version = "0.15", features = ["flamegraph", "prost-codec"] }
+ring = "0.17"
+pkcs8 = "0.10"
+quinn = "0.11"
+rcgen = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rmp-serde = "1"
+rsa = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["tls12", "ring"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.11"
+shadowsocks-crypto = { version = "0.8", features = ["v2"] }
 dashmap = "6"
 sha2 = "0.10"
 aes = "0.8"
@@ -28,12 +50,15 @@ crc32fast = "1"
 md-5 = "0.10"
 rand = "0.9"
 sha3 = "0.10"
+tokio-tungstenite = "0.27"
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
 uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x509-parser = "0.18"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [profile.release]
 opt-level = 3

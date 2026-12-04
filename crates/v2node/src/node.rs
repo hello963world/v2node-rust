@@ -96,6 +96,13 @@ impl NodeController {
         // First tick fires immediately; Go's tasks are delayed, so skip it.
         pull_tick.tick().await;
         push_tick.tick().await;
+        // Cert renewal (Go `renewCertTask`): every 24 h, only for
+        // dns/http modes; renewal never reloads the node (Go's
+        // lifecycle gap, kept deliberately — the new cert is picked
+        // up on the next full reload).
+        let renews = matches!(info.cert.cert_mode.as_str(), "dns" | "http");
+        let mut renew_tick = tokio::time::interval(Duration::from_secs(24 * 3600));
+        renew_tick.tick().await;
 
         loop {
             tokio::select! {
@@ -109,14 +116,24 @@ impl NodeController {
                 _ = push_tick.tick() => {
                     self.report_traffic(&info).await;
                 }
+                _ = renew_tick.tick(), if renews => {
+                    match crate::acme::renew_if_needed(&info.cert).await {
+                        Ok(true) => tracing::info!("renewed ACME certificate"),
+                        Ok(false) => {}
+                        Err(e) => tracing::info!(error = %e, "renew cert error"),
+                    }
+                }
             }
         }
     }
 
     /// Certificate handling (Go `node/cert.go`).
-    /// Modes: none/file are handled here; dns/http (ACME) and self
-    /// are Phase 2 cert work and currently log a warning instead of
-    /// failing startup; remote writes panel-provided cert/key files.
+    /// Modes `none`/`file`/`remote` are handled here; `dns`/`http`
+    /// go through ACME (`crate::acme::obtain`) and `self` through
+    /// rcgen (`crate::acme::generate_self_signed`). ACME/self
+    /// failures are logged, not fatal: the node keeps syncing and
+    /// reporting, but the inbound will not serve TLS without a
+    /// usable cert (see `start_inbound`).
     async fn request_cert(&self, info: &NodeInfo) {
         if info.security != 1 {
             return; // Reality (2) and None (0) never request certs.
@@ -137,57 +154,145 @@ impl NodeController {
                     let _ = tokio::fs::write(&cert.key_file, &cert.tls_key).await;
                 }
             }
+            "self" => {
+                if let Err(e) = crate::acme::generate_self_signed(cert, &info.tag) {
+                    tracing::error!(error = %e, "failed to generate self-signed certificate");
+                }
+            }
+            "dns" | "http" => {
+                if cert.cert_file.is_empty() || cert.key_file.is_empty() {
+                    tracing::error!("cert file path or key file path not exist");
+                    return;
+                }
+                if let Err(e) = crate::acme::obtain(cert, &cert.cert_mode).await {
+                    tracing::error!(error = %e, mode = %cert.cert_mode, "ACME certificate issuance failed");
+                }
+            }
             mode => {
-                // TODO(phase2-cert): dns/http via ACME, self via rcgen.
-                tracing::warn!(mode, "cert mode not yet implemented in Rust rewrite");
+                tracing::error!(mode, "unsupported certmode");
             }
         }
     }
 
-    /// Start the proxy inbound for this node (Phase 3 + TLS Phase 1).
-    /// `vless`/`trojan`/`vmess` are served over plain TCP when the node has
-    /// no TLS (`security == 0`) and over rustls-terminated TLS when
+    /// Start the proxy inbound for this node (Phase 3, TLS Phase 1,
+    /// and transports/REALITY Phase 3c). VLESS, Trojan, VMess and
+    /// AnyTLS are served over plain TCP when the node has no TLS
+    /// (`security == 0`) and over rustls-terminated TLS when
     /// `security == 1` (cert/key from `info.cert`, written by
-    /// `request_cert` for `remote` mode). If the TLS config cannot
-    /// be loaded the node syncs/reports but does **not** serve —
-    /// falling back to plain TCP would expose user traffic in the
-    /// clear. `security == 2` (REALITY) still warns and does not
-    /// serve; that is a later phase, not half-implemented here.
+    /// `request_cert` for `remote` mode); `security == 2` is REALITY
+    /// (see `reality.rs`). The transport (`info.common.network`:
+    /// tcp/ws/grpc/httpupgrade/splithttp/xhttp) wraps the stream
+    /// before the protocol handler sees it. `shadowsocks` is always
+    /// plain TCP — SS has its own encryption and Go forces
+    /// `Security == 0` for it (AUDIT.md §5.2) — plus a UDP relay on
+    /// the same port (Go `NetworkList: ["tcp", "udp"]`); `vless`
+    /// also gets a UDP relay (project framing, see `udp.rs`). If the
+    /// security config cannot be loaded the node syncs/reports but
+    /// does **not** serve — falling back to plain TCP would expose
+    /// user traffic in the clear.
     async fn start_inbound(&self, info: &NodeInfo) {
         match info.node_type.as_str() {
-            "vless" | "trojan" | "vmess" => {}
+            "vless" | "trojan" | "vmess" | "shadowsocks" | "anytls" => {}
+            "hysteria2" | "tuic" => {
+                // QUIC path: a UDP socket via quinn, not the TCP
+                // listener below.
+                self.start_quic_inbound(info).await;
+                return;
+            }
             other => {
                 tracing::warn!(protocol = %other, "protocol not yet implemented; node will sync but not serve");
                 return;
             }
         }
-        // TLS config is loaded once, before binding, so a bad cert
-        // fails loudly at startup instead of per connection.
-        let tls_config = if info.security == 1 {
-            match crate::tls::load_server_config(&info.cert.cert_file, &info.cert.key_file) {
-                Ok(c) => Some(c),
+        let network = info.common.network.as_str();
+        let transport = Arc::new(crate::transport::Transport::from_node(
+            network,
+            info.common.network_settings.as_ref(),
+        ));
+        // Vision only works over raw TCP under TLS/REALITY; a panel
+        // that configures it with another transport gets a warning
+        // and a plain (non-Vision) node instead of a broken one.
+        let mut flow = info.common.flow.clone();
+        if crate::vision::is_vision_flow(&flow) && network != "tcp" {
+            tracing::warn!(
+                flow = %flow, network = %network,
+                "xtls-rprx-vision requires raw TCP; ignoring the flow for this node"
+            );
+            flow.clear();
+        }
+        let is_tls = info.security != 0;
+        // Shadowsocks crypto config, validated once at startup:
+        // a bad cipher / server_key fails loudly here instead of
+        // per connection.
+        let ss_config = if info.node_type == "shadowsocks" {
+            match crate::shadowsocks::ShadowsocksConfig::from_panel(
+                &info.common.cipher,
+                &info.common.server_key,
+            ) {
+                Ok(c) => Some(Arc::new(c)),
                 Err(e) => {
-                    tracing::error!(error = %e, protocol = %info.node_type, "failed to load TLS certificate; node will sync but not serve");
+                    tracing::error!(error = %e, protocol = %info.node_type, "invalid shadowsocks config; node will sync but not serve");
                     return;
                 }
             }
-        } else if info.security == 2 {
-            tracing::warn!(
-                protocol = %info.node_type,
-                security = info.security,
-                "REALITY inbound not yet implemented; node will sync but not serve"
-            );
-            return;
-        } else if info.security != 0 {
-            tracing::warn!(
-                protocol = %info.node_type,
-                security = info.security,
-                "unknown security mode; node will sync but not serve"
-            );
-            return;
         } else {
             None
         };
+        // Security config is loaded once, before binding, so a bad
+        // cert or REALITY key fails loudly at startup instead of
+        // per connection. Shadowsocks never uses TLS (Go forces
+        // Security=0 for it).
+        let security = if info.node_type == "shadowsocks" {
+            crate::proxy::Security::Plain
+        } else {
+            match info.security {
+                0 => crate::proxy::Security::Plain,
+                1 => {
+                    // gRPC needs ALPN `h2` so the client picks HTTP/2.
+                    let alpn: &[&str] = if network == "grpc" { &["h2"] } else { &[] };
+                    match crate::tls::load_server_config_alpn(
+                        &info.cert.cert_file,
+                        &info.cert.key_file,
+                        alpn,
+                    ) {
+                        Ok(config) => crate::proxy::Security::Tls(
+                            tokio_rustls::TlsAcceptor::from(config),
+                        ),
+                        Err(e) => {
+                            tracing::error!(error = %e, protocol = %info.node_type, "failed to load TLS certificate; node will sync but not serve");
+                            return;
+                        }
+                    }
+                }
+                2 => match crate::reality::RealityConfig::from_settings(
+                    &info.common.tls_settings,
+                    network == "grpc",
+                ) {
+                    Ok(config) => crate::proxy::Security::Reality(Arc::new(config)),
+                    Err(e) => {
+                        tracing::error!(error = %e, protocol = %info.node_type, "invalid REALITY config; node will sync but not serve");
+                        return;
+                    }
+                },
+                other => {
+                    tracing::warn!(
+                        protocol = %info.node_type,
+                        security = other,
+                        "unknown security mode; node will sync but not serve"
+                    );
+                    return;
+                }
+            }
+        };
+        // AnyTLS runs over TLS (like Trojan): a plain-TCP node must
+        // not serve it.
+        if info.node_type == "anytls" && matches!(security, crate::proxy::Security::Plain) {
+            tracing::warn!(
+                protocol = "anytls",
+                "AnyTLS requires TLS (security=1); node will sync but not serve"
+            );
+            return;
+        }
         let listen = format!(
             "{}:{}",
             if info.common.listen_ip.is_empty() {
@@ -207,29 +312,147 @@ impl NodeController {
             limiters: Arc::clone(&self.proxy_limiters),
             tag: info.tag.clone(),
             vmess_replay: Arc::new(std::sync::Mutex::new(crate::vmess::VmessReplay::default())),
+            shadowsocks: ss_config,
+            flow,
+            is_tls,
+            network: network.to_string(),
         });
         let protocol = info.node_type.clone();
-        match tls_config {
-            Some(config) => {
-                let acceptor = tokio_rustls::TlsAcceptor::from(config);
-                tracing::info!(listen = %listen, protocol = %protocol, security = "tls", "inbound listening");
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        crate::proxy::serve_tls_inbound(&protocol, listener, acceptor, ctx).await
-                    {
-                        tracing::error!(error = %e, "inbound stopped");
-                    }
-                });
-            }
-            None => {
-                tracing::info!(listen = %listen, protocol = %protocol, "inbound listening");
-                tokio::spawn(async move {
-                    if let Err(e) = crate::proxy::serve_inbound(&protocol, listener, ctx).await {
-                        tracing::error!(error = %e, "inbound stopped");
-                    }
-                });
+        // UDP relay on the same port (Phase 3a): Shadowsocks serves
+        // UDP natively (Go NetworkList ["tcp","udp"]); VLESS UDP
+        // uses the project's first-datagram-header framing (see
+        // `udp.rs`). A failed UDP bind only logs — the TCP inbound
+        // still serves.
+        if matches!(protocol.as_str(), "shadowsocks" | "vless") {
+            match tokio::net::UdpSocket::bind(&listen).await {
+                Ok(sock) => {
+                    let ctx2 = Arc::clone(&ctx);
+                    let protocol2 = protocol.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::udp::serve_udp_inbound(&protocol2, sock, ctx2).await
+                        {
+                            tracing::error!(error = %e, "udp inbound stopped");
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::error!(listen = %listen, error = %e, "failed to bind UDP inbound");
+                }
             }
         }
+        let security_name = match info.security {
+            0 => "plain",
+            1 => "tls",
+            _ => "reality",
+        };
+        tracing::info!(listen = %listen, protocol = %protocol, security = security_name, network = %network, "inbound listening");
+        tokio::spawn(async move {
+            if let Err(e) =
+                crate::proxy::serve(&protocol, listener, ctx, transport, security).await
+            {
+                tracing::error!(error = %e, "inbound stopped");
+            }
+        });
+    }
+
+    /// Start a Hysteria2/TUIC inbound on a QUIC (UDP) endpoint.
+    /// Unlike the TCP/TLS path, QUIC binds its own UDP socket and
+    /// runs `quic::serve_quic_inbound`. Refusals are loud: a node
+    /// that cannot serve still syncs users/traffic, but never serves
+    /// without its configured TLS or obfuscation.
+    async fn start_quic_inbound(&self, info: &NodeInfo) {
+        let protocol = info.node_type.as_str();
+        // QUIC inbounds are TLS-only: the QUIC handshake needs the cert.
+        if info.security != 1 {
+            tracing::warn!(
+                protocol = %protocol,
+                security = info.security,
+                "Hysteria2/TUIC require TLS (security=1); node will sync but not serve"
+            );
+            return;
+        }
+        // Salamander obfuscation cannot be layered under quinn's
+        // public API (the Endpoint takes a plain UdpSocket; there is
+        // no packet hook), so a node configured with `obfs` must be
+        // refused rather than served without its obfuscation.
+        if !info.common.obfs.is_empty() {
+            tracing::error!(
+                protocol = %protocol,
+                "Salamander obfuscation (obfs) is not supported by the Rust QUIC stack; node will sync but not serve"
+            );
+            return;
+        }
+        let (alpn, congestion, quic_config) = match protocol {
+            "hysteria2" => (
+                vec![&b"h3"[..]],
+                crate::quic::Congestion::Bbr,
+                crate::quic::QuicProtocolConfig::Hysteria2(crate::hysteria2::Hysteria2Config {
+                    up_mbps: info.common.up_mbps,
+                    down_mbps: info.common.down_mbps,
+                    ignore_client_bandwidth: info.common.ignore_client_bandwidth,
+                }),
+            ),
+            _ => (
+                vec![&b"h3"[..], &b"tuic"[..]],
+                crate::quic::Congestion::parse(&info.common.congestion_control),
+                crate::quic::QuicProtocolConfig::Tuic(crate::tuic::TuicConfig {
+                    congestion_control: info.common.congestion_control.clone(),
+                    zero_rtt_handshake: info.common.zero_rtt_handshake,
+                }),
+            ),
+        };
+        let server_config = match crate::quic::server_config_for_node(
+            &info.cert.cert_file,
+            &info.cert.key_file,
+            &alpn,
+            congestion,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = %e, protocol = %protocol, "failed to load TLS certificate for QUIC; node will sync but not serve");
+                return;
+            }
+        };
+        let listen_ip = if info.common.listen_ip.is_empty() {
+            "0.0.0.0"
+        } else {
+            &info.common.listen_ip
+        };
+        let addr: std::net::SocketAddr =
+            match format!("{listen_ip}:{}", info.common.server_port).parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::error!(error = %e, protocol = %protocol, "invalid QUIC listen address; node will sync but not serve");
+                    return;
+                }
+            };
+        let endpoint = match quinn::Endpoint::server(server_config, addr) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::error!(error = %e, protocol = %protocol, listen = %addr, "failed to bind QUIC endpoint");
+                return;
+            }
+        };
+        let ctx = Arc::new(crate::proxy::InboundCtx {
+            users: Arc::clone(&self.proxy_users),
+            traffic: Arc::clone(&self.traffic),
+            limiters: Arc::clone(&self.proxy_limiters),
+            tag: info.tag.clone(),
+            vmess_replay: Arc::new(std::sync::Mutex::new(crate::vmess::VmessReplay::default())),
+            shadowsocks: None,
+            flow: String::new(),
+            is_tls: true,
+            network: protocol.to_string(),
+        });
+        let proto = protocol.to_string();
+        tracing::info!(listen = %addr, protocol = %proto, security = "tls", "QUIC inbound listening");
+        tokio::spawn(async move {
+            if let Err(e) =
+                crate::quic::serve_quic_inbound(&proto, endpoint, ctx, quic_config).await
+            {
+                tracing::error!(error = %e, "QUIC inbound stopped");
+            }
+        });
     }
 
     /// Initial user fetch + limiter creation.

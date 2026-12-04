@@ -1590,6 +1590,10 @@ mod tests {
             limiters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             tag: "test".to_string(),
             vmess_replay: Arc::new(std::sync::Mutex::new(VmessReplay::default())),
+            shadowsocks: None,
+            flow: String::new(),
+            is_tls: false,
+            network: "tcp".to_string(),
         })
     }
 

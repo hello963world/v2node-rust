@@ -32,7 +32,8 @@ use std::sync::Arc;
 
 /// Build a TLS server config from PEM `cert_file` (chain, leaf
 /// first) and `key_file` (PKCS#8, PKCS#1 RSA, or SEC1 EC private
-/// key — `rustls-pemfile::private_key` accepts any of them).
+/// key — `rustls-pemfile::private_key` accepts any of them), with
+/// no ALPN. See `load_server_config_alpn` for the ALPN variant.
 ///
 /// Returns `Error::Config` on empty paths, missing/unreadable
 /// files, unparseable PEM, an empty chain, a missing key, or a
@@ -40,6 +41,19 @@ use std::sync::Arc;
 /// fall back to plain TCP on failure — that would expose proxy
 /// traffic in the clear.
 pub fn load_server_config(cert_file: &str, key_file: &str) -> Result<Arc<ServerConfig>, Error> {
+    load_server_config_alpn(cert_file, key_file, &[])
+}
+
+/// Like `load_server_config`, but negotiates the given ALPN
+/// protocols. Used for HTTP/2-style transports: a gRPC node
+/// passes `["h2"]` so the client picks HTTP/2 (xray only sets
+/// ALPN for such transports; VLESS/Trojan over plain TLS
+/// negotiate none).
+pub fn load_server_config_alpn(
+    cert_file: &str,
+    key_file: &str,
+    alpn: &[&str],
+) -> Result<Arc<ServerConfig>, Error> {
     if cert_file.is_empty() || key_file.is_empty() {
         return Err(Error::Config(
             "tls: cert file path or key file path is empty".into(),
@@ -47,10 +61,11 @@ pub fn load_server_config(cert_file: &str, key_file: &str) -> Result<Arc<ServerC
     }
     let certs = load_certs(cert_file)?;
     let key = load_key(key_file)?;
-    let config = ServerConfig::builder()
+    let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| Error::Config(format!("tls: invalid certificate/key: {e}")))?;
+    config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
     Ok(Arc::new(config))
 }
 

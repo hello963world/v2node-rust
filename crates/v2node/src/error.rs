@@ -20,6 +20,9 @@ pub enum Error {
     #[error("proxy error: {0}")]
     Proxy(String),
 
+    #[error("acme error: {0}")]
+    Acme(String),
+
     #[error("{0}")]
     Other(#[from] anyhow::Error),
 }

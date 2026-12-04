@@ -5,24 +5,42 @@
 //! in their own modules and are filled in by later phases (see
 //! `RUST_REWRITE_PLAN.md`).
 
+pub mod acme;
+pub mod anytls;
 pub mod cli;
 pub mod config;
 pub mod dispatcher;
 pub mod error;
+pub mod hysteria2;
 pub mod limiter;
 pub mod logging;
 pub mod node;
 pub mod panel;
+pub mod pprof;
 pub mod proxy;
+pub mod quic;
+pub mod reality;
+pub mod shadowsocks;
 pub mod tls;
 pub mod traffic;
+pub mod transport;
+pub mod tuic;
+pub mod udp;
+pub mod vision;
 pub mod vmess;
+pub mod watch;
 
 pub use error::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Version string, set at build time by the release workflow
-/// (`-C link-arg` / env `V2NODE_VERSION`); falls back to the crate version.
+/// Version string. `V2NODE_VERSION` is injected **at build time**
+/// by the release workflow (`option_env!`); it falls back to the
+/// crate version for local builds. (A runtime env var of the same
+/// name is intentionally *not* read — the old `std::env::var`
+/// lookup would have let any shell environment override the
+/// reported version.)
 pub fn version() -> String {
-    std::env::var("V2NODE_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
+    option_env!("V2NODE_VERSION")
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_string()
 }

@@ -382,24 +382,29 @@ body key (`server.go EncodeResponseBody`).
 ## 5. Honest status / what is NOT done
 
 - Phase 1 done; Phase 2 done (typed panel client, sync loop, traffic
-  accounting, limiter, cert modes none/file/remote); Phase 3 partial:
-  **VLESS, Trojan and VMess inbounds are implemented** (TCP only,
+  accounting, limiter, cert modes none/file/remote, ACME dns/http +
+  self-signed, config watch, pprof); Phase 3 mostly done:
+  **VLESS, Trojan, VMess, Shadowsocks, Hysteria2, TUIC and AnyTLS
+  inbounds are implemented** (TCP only for VLESS/Trojan/VMess/SS,
   plain TCP when the node has no TLS, rustls-terminated TLS 1.2/1.3
   when `security == 1`; a bad cert means the node does not serve —
   no plain-TCP fallback; REALITY nodes still sync/report but do not
-  serve), dispatcher with the full panel route-action set.
-  `cargo test`: 41 tests pass (incl. TLS load + end-to-end TLS/VLESS
-  and TLS/VMess handshake tests, and VMess KDF/AuthID/header/chunk
-  vectors cross-checked against an independent Python port of the
-  spec); `cargo clippy`: clean; release build
-  verified (4.82 MB binary).
-- **Stubs (marked in code, not hidden):** Shadowsocks,
-  Hysteria2, TUIC, AnyTLS, REALITY / XTLS Vision, UDP relay,
-  WebSocket/gRPC/XHTTP transports, ACME (dns/http) and self-signed
-  cert generation, config-file watch reload, pprof. TLS inbound is
-  done (Phase 1); SNI-based fallback routing (xray `fallbacks`) is
-  not implemented — a non-proxy TLS connection is dropped, not
-  forwarded. See §6.
+  serve), dispatcher with the full panel route-action set, UDP relay
+  (VLESS project framing + Shadowsocks classic/2022).
+  `cargo test`: **85 lib tests + 4 mock-panel interop tests pass,
+  3 ignored** (UDP socket tests — the sandbox blocks UDP `send_to`;
+  run `cargo test -- --ignored` where UDP is permitted); `cargo
+  clippy`: clean; benchmarks in `BENCHMARKS.md` (criterion:
+  relay 4.71 GiB/s unthrottled, ~90 Mbps throttled at 100 Mbps).
+- **Stubs (marked in code, not hidden):** none of the major
+  protocol areas remain stubbed except SNI-based fallback routing
+  (xray `fallbacks`) — a non-proxy TLS connection is dropped, not
+  forwarded — and ML-DSA-65 for REALITY. Transports (WS/gRPC/XHTTP/
+  HTTPUpgrade), REALITY and XTLS Vision are implemented (Phase 3c).
+  See §6. QUIC handshake E2E tests skip in this sandbox (UDP
+  blocked) and are review-verified only until run where UDP works;
+  no interop test against real hysteria/tuic/anytls clients or a
+  real REALITY client yet.
 - **VMess limits (honest):** AEAD auth only — legacy MD5/`alterId`
   auth, basic (non-chunked) bodies, security types other than
   AES-128-GCM / ChaCha20-Poly1305, UDP command and Mux are
