@@ -145,7 +145,7 @@ impl NodeController {
     }
 
     /// Start the proxy inbound for this node (Phase 3 + TLS Phase 1).
-    /// `vless`/`trojan` are served over plain TCP when the node has
+    /// `vless`/`trojan`/`vmess` are served over plain TCP when the node has
     /// no TLS (`security == 0`) and over rustls-terminated TLS when
     /// `security == 1` (cert/key from `info.cert`, written by
     /// `request_cert` for `remote` mode). If the TLS config cannot
@@ -155,7 +155,7 @@ impl NodeController {
     /// serve; that is a later phase, not half-implemented here.
     async fn start_inbound(&self, info: &NodeInfo) {
         match info.node_type.as_str() {
-            "vless" | "trojan" => {}
+            "vless" | "trojan" | "vmess" => {}
             other => {
                 tracing::warn!(protocol = %other, "protocol not yet implemented; node will sync but not serve");
                 return;
@@ -206,6 +206,7 @@ impl NodeController {
             traffic: Arc::clone(&self.traffic),
             limiters: Arc::clone(&self.proxy_limiters),
             tag: info.tag.clone(),
+            vmess_replay: Arc::new(std::sync::Mutex::new(crate::vmess::VmessReplay::default())),
         });
         let protocol = info.node_type.clone();
         match tls_config {

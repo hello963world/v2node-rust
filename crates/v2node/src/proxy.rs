@@ -19,8 +19,18 @@
 //!     failed handshake drops the connection; there is never a
 //!     fallback to plain TCP.
 //!
+//!   * **VMess** — AEAD authentication (see `vmess.rs`): AuthID
+//!     (AES-128-ECB over timestamp+rand+CRC32, KDF from the user's
+//!     UUID, 120 s timestamp window, AuthID + session replay
+//!     protection), AES-128-GCM sealed header, body chunks in
+//!     AES-128-GCM or ChaCha20-Poly1305 (client's choice, `"auto"`
+//!     on the Go account), chunk masking / global padding /
+//!     authenticated length, AES-128-GCM sealed response header.
+//!     TCP only; UDP, Mux, legacy MD5 auth and non-chunked bodies
+//!     return explicit errors.
+//!
 //! NOT yet implemented (honest stubs — see RUST_REWRITE_PLAN.md):
-//! VMess, Shadowsocks, Hysteria2, TUIC, AnyTLS, REALITY, XTLS Vision,
+//! Shadowsocks, Hysteria2, TUIC, AnyTLS, REALITY, XTLS Vision,
 //! UDP relay, WebSocket/gRPC/XHTTP transports.
 
 use crate::error::Error;
@@ -324,6 +334,8 @@ pub struct InboundCtx {
     /// controller, updated on every user sync).
     pub limiters: Arc<tokio::sync::RwLock<HashMap<String, Arc<crate::limiter::UserLimiter>>>>,
     pub tag: String,
+    /// VMess AuthID / session replay state (see `vmess.rs`).
+    pub vmess_replay: Arc<std::sync::Mutex<crate::vmess::VmessReplay>>,
 }
 
 impl InboundCtx {
@@ -353,6 +365,7 @@ pub trait InboundHandler: Send + Sync {
 pub enum Handler {
     Vless(VlessHandler),
     Trojan(TrojanHandler),
+    Vmess(crate::vmess::VmessHandler),
 }
 
 impl Handler {
@@ -363,6 +376,7 @@ impl Handler {
         match self {
             Handler::Vless(h) => h.handle(stream, ctx).await,
             Handler::Trojan(h) => h.handle(stream, ctx).await,
+            Handler::Vmess(h) => h.handle(stream, ctx).await,
         }
     }
 }
@@ -553,10 +567,10 @@ pub struct Inbound {
     pub port: u16,
 }
 
-/// Start serving all inbounds. Currently supports `vless` and
-/// `trojan` (plain TCP; TLS wrapping is done by the caller when the
-/// node has TLS configured). Other protocols return an error naming
-/// the missing implementation.
+/// Start serving all inbounds. Currently supports `vless`,
+/// `trojan` and `vmess` (plain TCP; TLS wrapping is done by the
+/// caller when the node has TLS configured). Other protocols return
+/// an error naming the missing implementation.
 pub async fn serve(_inbounds: Vec<Inbound>) -> Result<(), Error> {
     Err(Error::Proxy(
         "proxy core: use serve_inbound() per node (Phase 3 — see RUST_REWRITE_PLAN.md)".to_string(),
@@ -574,6 +588,7 @@ pub async fn serve_inbound(
     let handler = match protocol {
         "vless" => Handler::Vless(VlessHandler),
         "trojan" => Handler::Trojan(TrojanHandler),
+        "vmess" => Handler::Vmess(crate::vmess::VmessHandler),
         other => {
             return Err(Error::Proxy(format!(
                 "protocol {other} is not implemented yet (Phase 3 — see RUST_REWRITE_PLAN.md)"
@@ -612,6 +627,7 @@ pub async fn serve_tls_inbound(
     let handler = match protocol {
         "vless" => Handler::Vless(VlessHandler),
         "trojan" => Handler::Trojan(TrojanHandler),
+        "vmess" => Handler::Vmess(crate::vmess::VmessHandler),
         other => {
             return Err(Error::Proxy(format!(
                 "protocol {other} is not implemented yet (Phase 3 — see RUST_REWRITE_PLAN.md)"
@@ -811,6 +827,7 @@ mod tests {
             traffic: Arc::new(TrafficCounter::new()),
             limiters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             tag: "test".to_string(),
+            vmess_replay: Arc::new(std::sync::Mutex::new(crate::vmess::VmessReplay::default())),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -19,7 +19,8 @@ traffic counters, `copy`-based relay with per-user accounting.
 | Dispatcher / routing rules | ✅ Done |
 | VLESS + Trojan inbounds (TCP, plain) | ✅ Done |
 | TLS inbounds (VLESS/Trojan over rustls TLS 1.2/1.3, PEM cert/key) | ✅ Done |
-| VMess, Shadowsocks, Hysteria2, TUIC, AnyTLS | ⏳ Not yet |
+| VMess inbound (TCP, plain + TLS; AEAD only, AES-128-GCM / ChaCha20-Poly1305, 120 s auth window) | ✅ Done |
+| Shadowsocks, Hysteria2, TUIC, AnyTLS | ⏳ Not yet |
 | REALITY inbounds, XTLS Vision | ⏳ Not yet |
 | ACME / self-signed certs, config watch, pprof | ⏳ Not yet |
 

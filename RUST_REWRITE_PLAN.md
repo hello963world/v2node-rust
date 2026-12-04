@@ -96,7 +96,7 @@ v2node (binary, tokio multi-thread)
 | Errors | `thiserror` / `anyhow` | Typed errors at boundaries, anyhow in main |
 | Shadowsocks | `shadowsocks` crate (shadowsocks-rust) | Mature, maintained; AEAD + 2022 ciphers |
 | UUID | `uuid` (v4) | VLESS/VMess user ids |
-| Crypto | `aes-gcm` / `chacha20poly1305`, `x25519-dalek`, `sha2`, `md5` | VMess AEAD, REALITY keys |
+| Crypto | `aes-gcm` / `chacha20poly1305`, `aes`, `x25519-dalek`, `sha2`, `sha3`, `md-5`, `crc32fast` | VMess AEAD, REALITY keys |
 | ACME | `acme2` (or `instant-acme`) | lego equivalent; decision at Phase 2 cert work |
 | Rate limiting | own token bucket (atomic) | Hot path must not lock; Go used `juju/ratelimit` buckets |
 
@@ -107,7 +107,7 @@ v2node (binary, tokio multi-thread)
 | Shadowsocks (AEAD, 2022) | `shadowsocks` crate | Planned — mature crate |
 | Trojan | Own implementation over rustls (header = 56-byte hex SHA-224 password + CRLF + SOCKS5-style addr) | Planned — simple wire format |
 | VLESS | Own implementation (see wire format below) | Planned — minimal, stateless |
-| VMess | Own implementation (AES-128-GCM / ChaCha20-Poly1305, time-based auth) | Planned — hardest; time-sync + KDF must match xray |
+| VMess | Own implementation (AES-128-GCM / ChaCha20-Poly1305, time-based auth) | Done (TCP, plain + TLS; AEAD only — see §4 "VMess (Phase 2)") |
 | Hysteria2 / TUIC / AnyTLS | QUIC-based; `quinn` crate | **Out of scope for first cut** — marked stub; see §6 |
 | REALITY / XTLS Vision | REALITY handshake (TLS ClientHello relay to dest site) is a large undertaking; Vision = direct-copy fast path after TLS sniffing | **Phase 3 stretch** — TLS first, REALITY marked not-implemented until proven |
 
@@ -120,13 +120,27 @@ layer; VLESS must never run bare on a public port. XTLS Vision:
 after recognising inner TLS traffic, switch to a direct-copy path
 instead of re-processing the already-encrypted bytes.
 
-**VMess wire format (researched):** time-based auth (client/server
-clock must agree), AES-128-GCM or ChaCha20-Poly1305 AEAD, KDF
-derives keys from UUID + timestamp; header carries command +
-address; body is chunked AEAD. This is the highest-risk protocol
-to get byte-compatible with xray clients — it gets its own crate
-module, unit tests against known vectors, and is marked
-experimental until interop-tested against a real xray client.
+**VMess wire format (implemented, Phase 2):** AEAD only — AuthID
+(AES-128-ECB over timestamp+rand+CRC32, key `KDF16(cmdKey, "AES
+Auth ID Encryption")`, `cmdKey = MD5(UUID +
+"c48619fe-8f02-49e0-b9e9-edf763e17e21")`, 120 s timestamp window
+with AuthID + session replay protection), AES-128-GCM sealed
+header (KDF-derived keys/nonces, AAD = AuthID), plain header
+(version 1, body IV/key, response byte, options, security
+3=AES-128-GCM / 4=ChaCha20-Poly1305, command, port *before*
+address, FNV-1a checksum), chunked AEAD body (nonce =
+count||IV[2..12], ChaCha key = MD5(key)||MD5(MD5(key)), SHAKE-128
+length masking, global padding, authenticated length with
+`KDF16(bodyKey, "auth_len")`, sealed-empty terminator chunk),
+AES-128-GCM sealed response header (keys from
+SHA256(bodyKey/IV)[:16]). Legacy MD5/`alterId` auth, basic
+(non-chunked) bodies, other security types, UDP and Mux return
+explicit errors. Byte-compat evidence: unit tests pin KDF /
+AuthID / header / response / chunk vectors computed with an
+independent Python port of the same spec (no published
+xray-issued VMess AEAD test vector was found — see §4). Still
+marked experimental until interop-tested against a real xray
+client (Phase 4 gate).
 
 **Relay / performance:**
 - `tokio::io::copy_bidirectional` for the data path (vectored
@@ -149,7 +163,7 @@ experimental until interop-tested against a real xray client.
 | 0 | Audit + design doc (this file) | Done (audit files + this plan) |
 | 1 | Workspace skeleton: Cargo workspace, `v2node` binary, CLI, config, logging, errors | Done — `cargo check` clean |
 | 2 | Panel client + node sync + traffic accounting + limiter + cert | Done (typed models, ETag, msgpack/JSON users, sync/report tasks, token bucket, cert modes none/file/remote; ACME/self-signed still stub) |
-| 3 | Proxy core: inbounds/outbounds, dispatcher/routing, Shadowsocks/Trojan/VLESS, VMess | Partial — VLESS + Trojan (TCP, plain + TLS) done; dispatcher done; VMess/Shadowsocks/Hysteria2/TUIC/AnyTLS/REALITY/Vision/UDP/WS/gRPC/XHTTP not yet |
+| 3 | Proxy core: inbounds/outbounds, dispatcher/routing, Shadowsocks/Trojan/VLESS, VMess | Partial — VLESS + Trojan + VMess (TCP, plain + TLS) done; dispatcher done; Shadowsocks/Hysteria2/TUIC/AnyTLS/REALITY/Vision/UDP/WS/gRPC/XHTTP not yet |
 | 4 | Optimization + hardening: release profile, zero-copy, benchmarks, tests | Partial — release profile + clippy + 19 tests done; benchmarks + interop tests pending |
 | 5 | Docs + release: English README, GitHub Actions `cargo build --release`, install notes | Planned |
 
@@ -289,25 +303,113 @@ means the node does not serve at all (never a plain-TCP fallback).
   TLS 1.3 下 SNI 仍明文传输；REALITY 则是借用真实网站握手、无需
   本地证书——与 TLS 入站是不同的实现，故 REALITY 单独立为后续阶段）
 
+### VMess (Phase 2)
+
+Decisions recorded from this research: AEAD-only server
+(`proxy/vmess/aead` + `proxy/vmess/encoding` in xray-core);
+120 s AuthID window (`authid.go`: `> 120` rejected, AuthID
+replay filter 120 s, session `(user, bodyKey, bodyIV)` replay
+3 min); nested-HMAC-SHA256 KDF (Go `hash2` trick = the
+`RecursiveHash` port in vmess-aead-python); header always
+AES-128-GCM with AAD = AuthID; body cipher is the client's
+choice (`"auto"` on the Go account = AES-128-GCM or
+ChaCha20-Poly1305); chunk nonce = counter||IV[2..12]; ChaCha
+key = MD5(key)||MD5(MD5(key)); SHAKE-128 masking consumes
+padding-length u16 before mask u16 per chunk; terminator is a
+sealed-empty chunk (`size == 16 + padding`, tag/padding bytes
+left unread, per `common/crypto/auth.go`); response header
+keys derive from SHA256(bodyKey/IV)[:16], while the response
+authenticated-length key still derives from the *request*
+body key (`server.go EncodeResponseBody`).
+
+#### English
+- VMess Protocol, V2Fly — https://www.v2fly.org/en_US/developer/protocols/vmess.html
+  (AEAD AuthID/header/body/response formats, KDF, CmdKey,
+  FNV-1a header checksum, chunk masking/padding, security
+  byte values 3/4)
+- VMess Protocol, Project X — https://xtls.github.io/en/development/protocols/vmess.html
+  (same spec; MD5 auth documented as deprecated)
+- xray-core `proxy/vmess/aead/kdf.go` —
+  https://raw.githubusercontent.com/XTLS/Xray-core/main/proxy/vmess/aead/kdf.go
+  (nested-HMAC KDF source)
+- xray-core `proxy/vmess/aead/encrypt.go` —
+  https://raw.githubusercontent.com/XTLS/Xray-core/main/proxy/vmess/aead/encrypt.go
+  (`Seal/OpenVMessAEADHeader` source)
+- xray-core `proxy/vmess/aead/authid.go` —
+  https://raw.githubusercontent.com/XTLS/Xray-core/main/proxy/vmess/aead/authid.go
+  (AuthID AES-ECB + CRC32, 120 s window, replay filter source)
+- xray-core `proxy/vmess/encoding/server.go` —
+  https://raw.githubusercontent.com/XTLS/Xray-core/main/proxy/vmess/encoding/server.go
+  (server header/body/response decode+encode, session history)
+- xray-core `proxy/vmess/encoding/client.go` —
+  https://raw.githubusercontent.com/XTLS/Xray-core/main/proxy/vmess/encoding/client.go
+  (client header/body encode, `GenerateChunkNonce`, response
+  decode — the mirror the server must match)
+- xray-core `proxy/vmess/encoding/auth.go` —
+  https://raw.githubusercontent.com/XTLS/Xray-core/main/proxy/vmess/encoding/auth.go
+  (ChaCha key derivation, SHAKE size parser)
+- xray-core `common/crypto/auth.go` / `chunk.go` —
+  https://raw.githubusercontent.com/XTLS/Xray-core/main/common/crypto/auth.go
+  (AuthenticationReader/Writer: terminator rule, padding
+  order, AEAD length parser)
+- vmess-aead-python — https://github.com/mnixry/vmess-aead-python
+  (`kdf.py` RecursiveHash, `headers/request.py`,
+  `encoding.py`; tested against captured traffic — used as
+  the independent cross-check for the vectors pinned in
+  `crates/v2node/src/vmess.rs` tests)
+- VMess - Proxy Wiki — https://mfsga.github.io/Proxy_WIKI/protocols/vmess.html
+  (current AEAD flow vs legacy MD5/alterId history)
+- WaterWall VmessServer docs —
+  https://radkesvat.github.io/WaterWall-Docs/docs/noderefs/VmessServer
+  (independent confirmation: AuthIDs accepted within an
+  inclusive 120 s window, session replay interval 3 min)
+- No published xray-issued VMess AEAD test vector was found
+  (searched EN + ZH); the pinned vectors were therefore
+  computed with the Python port above and are labelled as
+  cross-implementation checks, not xray-issued vectors.
+
+#### Chinese （中文）
+- VMess 协议 - XTLS/Xray-core（中文深挖）—
+  https://opendeep.wiki/XTLS/Xray-core/4-proxy-protocols.vmess
+  （`proxy/vmess` 账户模型、AEAD 密钥推导链、请求头加密
+  封装、数据体分块加密与掩码/填充机制；与英文源码逐项
+  核对一致）
+- VMess vs VLESS（中文对照时钟窗口）—
+  https://velivpn.com/guides/vmess-vs-vless/
+  （VMess 依赖系统时间，服务端只接受 ±120 秒内的 AuthID；
+  `aid=0` 即 VMessAEAD，`aid≠0` 为已弃用的旧模式）
+
 ## 5. Honest status / what is NOT done
 
 - Phase 1 done; Phase 2 done (typed panel client, sync loop, traffic
   accounting, limiter, cert modes none/file/remote); Phase 3 partial:
-  **VLESS and Trojan inbounds are implemented** (TCP only, plain
-  TCP when the node has no TLS, rustls-terminated TLS 1.2/1.3 when
-  `security == 1`; a bad cert means the node does not serve — no
-  plain-TCP fallback; REALITY nodes still sync/report but do not
+  **VLESS, Trojan and VMess inbounds are implemented** (TCP only,
+  plain TCP when the node has no TLS, rustls-terminated TLS 1.2/1.3
+  when `security == 1`; a bad cert means the node does not serve —
+  no plain-TCP fallback; REALITY nodes still sync/report but do not
   serve), dispatcher with the full panel route-action set.
-  `cargo test`: 27 tests pass (incl. TLS load + end-to-end TLS/VLESS
-  handshake tests); `cargo clippy`: clean; release build
-  verified (4.83 MB binary).
-- **Stubs (marked in code, not hidden):** VMess, Shadowsocks,
+  `cargo test`: 41 tests pass (incl. TLS load + end-to-end TLS/VLESS
+  and TLS/VMess handshake tests, and VMess KDF/AuthID/header/chunk
+  vectors cross-checked against an independent Python port of the
+  spec); `cargo clippy`: clean; release build
+  verified (4.82 MB binary).
+- **Stubs (marked in code, not hidden):** Shadowsocks,
   Hysteria2, TUIC, AnyTLS, REALITY / XTLS Vision, UDP relay,
   WebSocket/gRPC/XHTTP transports, ACME (dns/http) and self-signed
   cert generation, config-file watch reload, pprof. TLS inbound is
   done (Phase 1); SNI-based fallback routing (xray `fallbacks`) is
   not implemented — a non-proxy TLS connection is dropped, not
   forwarded. See §6.
+- **VMess limits (honest):** AEAD auth only — legacy MD5/`alterId`
+  auth, basic (non-chunked) bodies, security types other than
+  AES-128-GCM / ChaCha20-Poly1305, UDP command and Mux are
+  rejected with explicit errors. No published xray-issued VMess
+  AEAD test vector was found: the pinned vectors were computed
+  with an independent Python port of the spec
+  (`/tmp/vmess_ref.py`, not committed) and cross-checked against
+  this implementation — they prove the two implementations agree,
+  not that either matches xray byte-for-byte. Interop against a
+  real xray client is still an open Phase 4 gate.
 - **Not tested against a real panel or real xray clients yet.**
   `cargo check`/`cargo test` verify compilation and unit behaviour
   only; interop testing against a real V2Board panel and real

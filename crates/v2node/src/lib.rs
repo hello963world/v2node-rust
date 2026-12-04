@@ -16,6 +16,7 @@ pub mod panel;
 pub mod proxy;
 pub mod tls;
 pub mod traffic;
+pub mod vmess;
 
 pub use error::Error;
 pub type Result<T> = std::result::Result<T, Error>;

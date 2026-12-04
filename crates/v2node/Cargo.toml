@@ -15,8 +15,14 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+aes.workspace = true
+aes-gcm.workspace = true
+chacha20poly1305.workspace = true
 clap.workspace = true
+crc32fast.workspace = true
 dashmap.workspace = true
+md-5.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 rmp-serde.workspace = true
 rustls.workspace = true
@@ -24,6 +30,7 @@ rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sha3.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
