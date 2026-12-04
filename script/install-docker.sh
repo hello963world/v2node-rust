@@ -164,6 +164,11 @@ services:
     container_name: v2node
     restart: unless-stopped
     network_mode: host
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - ./config.json:/etc/v2node/config.json:ro
       - ./logs:/var/log/v2node
