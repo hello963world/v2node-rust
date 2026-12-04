@@ -79,40 +79,53 @@ only.
 
 ## Docker installer script
 
-`script/install-docker.sh` is the one-command setup: it
-installs Docker (+ the compose plugin) and prerequisites when
-missing, prompts for the panel address / node ID / node key
-(or takes `--api-host`, `--node-id`, `--api-key`), writes
-`config.json` and `docker-compose.yml` under
-`/opt/v2node-docker/`, and starts the node from
-`ghcr.io/hello963world/v2node-rust:latest` with the access log
-enabled at `/opt/v2node-docker/logs/access.log`. Re-running it
-against an existing install keeps the existing `config.json`
-and acts as an update (`pull` + recreate). `--dry-run` prints
-everything it would do without changing the system.
+`script/install-docker.sh` is the one smart entry point. It
+inspects the server and picks the right path:
+
+- **Fresh install** — nothing found: installs Docker (+ the
+  compose plugin) and prerequisites when missing, prompts for
+  the panel address / node ID / node key (or takes
+  `--api-host`, `--node-id`, `--api-key`), writes `config.json`
+  and `docker-compose.yml` under `/opt/v2node-docker/`, and
+  starts the node from `ghcr.io/hello963world/v2node-rust:latest`
+  with the access log enabled at
+  `/opt/v2node-docker/logs/access.log`. Docker container logs
+  are capped (10 MB × 3) so logs can never fill the disk.
+- **Migration** — an old Go v2node is found, either as a
+  systemd/OpenRC service or as a Docker container mounting
+  `/etc/v2node`: see "Migrating from the old Go v2node" below.
+- **Update** — v2node-rust is already installed (our compose
+  file or a container from our image): it pulls the latest
+  image, recreates the container, verifies it, and reports
+  the version before and after.
+
+`--dry-run` prints everything it would do without changing
+the system. `script/migrate.sh` is kept as a thin wrapper
+that downloads and runs this installer.
 
 ## Migrating from the old Go v2node
 
-`script/migrate.sh` upgrades an existing Go v2node server in
-place:
+The migration path of `script/install-docker.sh` upgrades an
+existing Go v2node server in place:
 
-1. Detects the old install (systemd or OpenRC service
-   `v2node`, config at `/etc/v2node/config.json`) and prints
-   the settings it found (API key masked).
+1. Detects the old install — a systemd or OpenRC service
+   `v2node`, and/or a running Docker container that mounts
+   `/etc/v2node` and does not run the v2node-rust image —
+   and prints the settings it found (API key masked).
 2. Backs up the config, binary dir, unit file and management
    script to `/opt/v2node-migration-backup-<timestamp>`.
 3. Installs Docker + prerequisites if missing.
-4. Stops and disables the old service (files kept).
+4. Stops the old node: service disabled, and/or the old
+   container stopped with its restart policy disabled so it
+   cannot retake the port.
 5. Deploys the Rust node in Docker reusing the **same**
    `config.json` verbatim — same panel host, node ID and key,
    same log level.
-6. Verifies panel sync + inbound listening from the container
-   logs (up to 60 s). On failure it automatically rolls back:
-   container removed, old service re-enabled and started.
-7. With `--remove-old`, the old binary/unit files are also
-   deleted after a successful migration (the backup remains).
-
-`--dry-run` prints the full plan without changing anything.
+6. Verifies the new node (listening socket owned by the
+   v2node process, no ERROR/panic in the logs — independent
+   of the configured log level). On failure it automatically
+   rolls back: new container removed, old service/container
+   started again.
 
 ## Logging
 
