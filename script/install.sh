@@ -86,10 +86,10 @@ fi
 
 # os version
 if [[ -f /etc/os-release ]]; then
-    os_version=$(awk -F'[= ."]' '/VERSION_ID/{print $3}' /etc/os-release)
+    os_version=$(awk -F'[= .\"]' '/VERSION_ID/{print $3}' /etc/os-release)
 fi
 if [[ -z "$os_version" && -f /etc/lsb-release ]]; then
-    os_version=$(awk -F'[= ."]+' '/DISTRIB_RELEASE/{print $2}' /etc/lsb-release)
+    os_version=$(awk -F'[= .\"]+' '/DISTRIB_RELEASE/{print $2}' /etc/lsb-release)
 fi
 
 if [[ x"${release}" == x"centos" ]]; then
@@ -114,16 +114,16 @@ install_base() {
     need_install_apt() {
         local packages=("$@")
         local missing=()
-        
+
         # Check installed packages in batches
         local installed_list=$(dpkg-query -W -f='${Package}\n' 2>/dev/null | sort)
-        
+
         for p in "${packages[@]}"; do
             if ! echo "$installed_list" | grep -q "^${p}$"; then
                 missing+=("$p")
             fi
         done
-        
+
         if [[ ${#missing[@]} -gt 0 ]]; then
             echo "Installing missing packages: ${missing[*]}"
             apt-get update -y >/dev/null 2>&1
@@ -134,16 +134,16 @@ install_base() {
     need_install_yum() {
         local packages=("$@")
         local missing=()
-        
+
         # Check installed packages in batches
         local installed_list=$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | sort)
-        
+
         for p in "${packages[@]}"; do
             if ! echo "$installed_list" | grep -q "^${p}$"; then
                 missing+=("$p")
             fi
         done
-        
+
         if [[ ${#missing[@]} -gt 0 ]]; then
             echo "Installing missing packages: ${missing[*]}"
             yum install -y "${missing[@]}" >/dev/null 2>&1
@@ -153,16 +153,16 @@ install_base() {
     need_install_apk() {
         local packages=("$@")
         local missing=()
-        
+
         # Check installed packages in batches
         local installed_list=$(apk info 2>/dev/null | sort)
-        
+
         for p in "${packages[@]}"; do
             if ! echo "$installed_list" | grep -q "^${p}$"; then
                 missing+=("$p")
             fi
         done
-        
+
         if [[ ${#missing[@]} -gt 0 ]]; then
             echo "Installing missing packages: ${missing[*]}"
             apk add --no-cache "${missing[@]}" >/dev/null 2>&1
@@ -267,13 +267,13 @@ install_v2node() {
     cd /usr/local/v2node/
 
     if  [[ -z "$version_param" ]] ; then
-        last_version=$(curl -Ls "https://api.github.com/repos/hello963world/v2node/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        last_version=$(curl -Ls "https://api.github.com/repos/hello963world/v2node-rust/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
         if [[ ! -n "$last_version" ]]; then
             echo -e "${red}Failed to detect the v2node version, possibly because the GitHub API rate limit was exceeded. Please try again later or manually specify a v2node version to install${plain}"
             exit 1
         fi
         echo -e "${green}Detected the latest version: ${last_version}，Starting installation...${plain}"
-        url="https://github.com/hello963world/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
+        url="https://github.com/hello963world/v2node-rust/releases/download/${last_version}/v2node-linux-${arch}.zip"
         curl -sL "$url" | pv -s 30M -W -N "Download progress" > /usr/local/v2node/v2node-linux.zip
         if [[ $? -ne 0 ]]; then
             echo -e "${red}Failed to download v2node, please make sure your server can download files from GitHub${plain}"
@@ -281,7 +281,7 @@ install_v2node() {
         fi
     else
         last_version="v${version_param#v}"
-        url="https://github.com/hello963world/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
+        url="https://github.com/hello963world/v2node-rust/releases/download/${last_version}/v2node-linux-${arch}.zip"
         curl -sL "$url" | pv -s 30M -W -N "Download progress" > /usr/local/v2node/v2node-linux.zip
         if [[ $? -ne 0 ]]; then
             echo -e "${red}Failed to download v2node $1, please make sure this version exists${plain}"
@@ -375,7 +375,7 @@ EOF
     fi
 
 
-    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/hello963world/v2node/main/script/v2node.sh
+    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/v2node.sh
     chmod +x /usr/bin/v2node
 
     cd $cur_dir
