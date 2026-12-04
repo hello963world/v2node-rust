@@ -17,7 +17,12 @@ pub enum Commands {
     /// Run the node server.
     Server {
         /// Path to the node configuration file (JSON).
-        #[arg(short, long, value_name = "FILE", default_value = "/etc/v2node/config.json")]
+        #[arg(
+            short,
+            long,
+            value_name = "FILE",
+            default_value = "/etc/v2node/config.json"
+        )]
         config: PathBuf,
 
         /// Watch the config file and reload on change.

@@ -54,12 +54,13 @@
 //! Hysteria2, TUIC.
 
 use crate::error::Error;
+use crate::fallback::{ConnMeta, FallbackRouter};
 use crate::limiter::TokenBucket;
 use crate::traffic::TrafficCounter;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
@@ -87,7 +88,12 @@ impl Address {
                     return Err(Error::Proxy("address: truncated ipv4".into()));
                 }
                 Ok((
-                    Address::Ipv4(Ipv4Addr::new(buf[pos + 1], buf[pos + 2], buf[pos + 3], buf[pos + 4])),
+                    Address::Ipv4(Ipv4Addr::new(
+                        buf[pos + 1],
+                        buf[pos + 2],
+                        buf[pos + 3],
+                        buf[pos + 4],
+                    )),
                     5,
                 ))
             }
@@ -157,7 +163,10 @@ pub fn parse_vless_request(buf: &[u8]) -> Result<VlessRequest, Error> {
         return Err(Error::Proxy("vless: header too short".into()));
     }
     if buf[0] != 0 {
-        return Err(Error::Proxy(format!("vless: unsupported version {}", buf[0])));
+        return Err(Error::Proxy(format!(
+            "vless: unsupported version {}",
+            buf[0]
+        )));
     }
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&buf[1..17]);
@@ -257,7 +266,11 @@ pub fn trojan_password_matches(password_hex: &str, password: &str) -> bool {
     password_hex
         .as_bytes()
         .iter()
-        .zip(digest.iter().flat_map(|b| [HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]))
+        .zip(
+            digest
+                .iter()
+                .flat_map(|b| [HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]),
+        )
         .all(|(a, b)| a.eq_ignore_ascii_case(&b))
 }
 
@@ -322,14 +335,9 @@ where
         if n == 0 {
             break;
         }
-        if let Some(b) = &bucket {
-            // Blocking throttle (Go's ratelimit Bucket.Wait): sleep
-            // exactly until the bucket holds this chunk.
-            while !b.try_consume(n as u64) {
-                let wait = b.wait_ms(n as u64).max(1);
-                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-            }
-        }
+        // Blocking throttle (Go's ratelimit Bucket.Wait); see
+        // `limiter::wait_for_tokens`.
+        crate::limiter::wait_for_tokens(&bucket, n as u64).await;
         writer.write_all(&buf[..n]).await?;
         total += n as u64;
     }
@@ -369,6 +377,11 @@ pub struct InboundCtx {
     /// `"grpc"`, `"httpupgrade"`, `"splithttp"` / `"xhttp"`).
     /// Vision only works over raw `"tcp"`.
     pub network: String,
+    /// SNI fallback table for this inbound (xray `fallbacks`),
+    /// `None` when the node configures none. Only consulted by
+    /// the VLESS/Trojan handlers, and only for TLS/REALITY
+    /// inbounds over raw TCP (see `fallback.rs`).
+    pub fallbacks: Option<Arc<FallbackRouter>>,
 }
 
 impl InboundCtx {
@@ -387,8 +400,17 @@ impl InboundCtx {
 /// protocol's `handle`, so there is no vtable cost at all — and no
 /// per-packet dispatch either, since the handler is chosen once
 /// per connection.
+///
+/// `meta` is the per-connection TLS metadata (SNI / negotiated
+/// ALPN / addresses) the VLESS/Trojan handlers need for SNI
+/// fallback routing; other handlers ignore it.
 pub trait InboundHandler: Send + Sync {
-    fn handle<S>(&self, stream: S, ctx: Arc<InboundCtx>) -> impl std::future::Future<Output = Result<(), Error>> + Send
+    fn handle<S>(
+        &self,
+        stream: S,
+        ctx: Arc<InboundCtx>,
+        meta: &ConnMeta,
+    ) -> impl std::future::Future<Output = Result<(), Error>> + Send
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static;
 }
@@ -404,16 +426,21 @@ pub enum Handler {
 }
 
 impl Handler {
-    pub async fn handle<S>(&self, stream: S, ctx: Arc<InboundCtx>) -> Result<(), Error>
+    pub async fn handle<S>(
+        &self,
+        stream: S,
+        ctx: Arc<InboundCtx>,
+        meta: &ConnMeta,
+    ) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         match self {
-            Handler::Vless(h) => h.handle(stream, ctx).await,
-            Handler::Trojan(h) => h.handle(stream, ctx).await,
-            Handler::Vmess(h) => h.handle(stream, ctx).await,
-            Handler::Shadowsocks(h) => h.handle(stream, ctx).await,
-            Handler::AnyTls(h) => h.handle(stream, ctx).await,
+            Handler::Vless(h) => h.handle(stream, ctx, meta).await,
+            Handler::Trojan(h) => h.handle(stream, ctx, meta).await,
+            Handler::Vmess(h) => h.handle(stream, ctx, meta).await,
+            Handler::Shadowsocks(h) => h.handle(stream, ctx, meta).await,
+            Handler::AnyTls(h) => h.handle(stream, ctx, meta).await,
         }
     }
 }
@@ -422,134 +449,159 @@ impl Handler {
 #[derive(Debug, Clone, Copy)]
 pub struct VlessHandler;
 
+/// On an authentication/parse failure, forward the connection
+/// to the fallback destination when the inbound configures one —
+/// and only then. Fallback requires a TLS/REALITY inbound over
+/// raw TCP (xray: fallbacks are TCP+TLS only); plain-TCP nodes
+/// and WS/gRPC/XHTTP nodes drop the connection as before. When
+/// no rule matches, or the fallback relay itself fails, the
+/// original error is returned (the connection is dropped).
+async fn maybe_fallback<S>(
+    stream: S,
+    prefix: Vec<u8>,
+    ctx: &Arc<InboundCtx>,
+    meta: &ConnMeta,
+    err: Error,
+) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let Some(router) = &ctx.fallbacks else {
+        return Err(err);
+    };
+    if !ctx.is_tls || ctx.network != "tcp" {
+        return Err(err);
+    }
+    let Some(rule) = router.lookup(meta.sni.as_deref(), meta.alpn.as_deref(), &prefix) else {
+        return Err(err);
+    };
+    tracing::debug!(dest = %rule.dest, error = %err, "auth failed; falling back");
+    match crate::fallback::relay_fallback(stream, prefix, rule, meta.peer, meta.local).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            tracing::debug!(error = %e, "fallback relay failed");
+            Err(err)
+        }
+    }
+}
+
 impl InboundHandler for VlessHandler {
-    fn handle<S>(&self, stream: S, ctx: Arc<InboundCtx>) -> impl std::future::Future<Output = Result<(), Error>> + Send
+    fn handle<S>(
+        &self,
+        stream: S,
+        ctx: Arc<InboundCtx>,
+        meta: &ConnMeta,
+    ) -> impl std::future::Future<Output = Result<(), Error>> + Send
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        self.handle_vless(stream, ctx)
+        self.handle_vless(stream, ctx, meta)
     }
 }
 
 impl VlessHandler {
-    async fn handle_vless<S>(&self, stream: S, ctx: Arc<InboundCtx>) -> Result<(), Error>
+    async fn handle_vless<S>(
+        &self,
+        mut stream: S,
+        ctx: Arc<InboundCtx>,
+        meta: &ConnMeta,
+    ) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-    // Split up front: the read half is parsed with a BufReader and
-    // the write half takes the response header. The halves are
-    // re-joined (via `SplitStream`) for the relay — and, for
-    // Vision, the read half is wrapped in the unpadder first.
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
-    // Read the header field by field (exact reads: TCP may split it).
-    let mut head = [0u8; 18];
-    reader.read_exact(&mut head).await?;
-    if head[0] != 0 {
-        return Err(Error::Proxy(format!("vless: unsupported version {}", head[0])));
-    }
-    let mut uuid = [0u8; 16];
-    uuid.copy_from_slice(&head[1..17]);
-    let addons_len = head[17] as usize;
-    let mut addons = vec![0u8; addons_len];
-    reader.read_exact(&mut addons).await?;
-    // The addons carry the client's flow (protobuf `Addons{Flow}`);
-    // empty for non-Vision clients.
-    let client_flow = crate::vision::parse_addons_flow(&addons)?;
-    let mut cmd = [0u8; 1];
-    reader.read_exact(&mut cmd).await?;
-    let command = match cmd[0] {
-        1 => VlessCommand::Tcp,
-        2 => VlessCommand::Udp,
-        3 => VlessCommand::Mux,
-        c => return Err(Error::Proxy(format!("vless: unknown command {c}"))),
-    };
-    let mut port_b = [0u8; 2];
-    reader.read_exact(&mut port_b).await?;
-    let port = u16::from_be_bytes(port_b);
-    let mut atype = [0u8; 1];
-    reader.read_exact(&mut atype).await?;
-    let address = match atype[0] {
-        1 => {
-            let mut b = [0u8; 4];
-            reader.read_exact(&mut b).await?;
-            Address::Ipv4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))
+        // Read the decrypted first packet into a prefix and parse the
+        // header from it, instead of reading field-by-field: on an
+        // auth failure the whole first packet is still available to
+        // forward to the fallback destination (see `maybe_fallback`).
+        // `read_first_packet` keeps reading while the header is
+        // incomplete (TCP may split it) and stops as soon as the
+        // header parses or is definitively invalid.
+        let (prefix, parsed) = crate::fallback::read_first_packet(&mut stream, |buf| {
+            parse_vless_request(buf).map(|req| req.header_len)
+        })
+        .await;
+        let header_len = match parsed {
+            Ok(n) => n,
+            Err(e) => return maybe_fallback(stream, prefix, &ctx, meta, e).await,
+        };
+        let req = parse_vless_request(&prefix)?;
+        debug_assert_eq!(req.header_len, header_len);
+        let uuid_str = uuid::Uuid::from_bytes(req.uuid).to_string();
+        if !ctx.users.read().await.contains_key(&uuid_str) {
+            return maybe_fallback(
+                stream,
+                prefix,
+                &ctx,
+                meta,
+                Error::Proxy(format!("vless: unknown user {uuid_str}")),
+            )
+            .await;
         }
-        2 => {
-            let mut l = [0u8; 1];
-            reader.read_exact(&mut l).await?;
-            let mut b = vec![0u8; l[0] as usize];
-            reader.read_exact(&mut b).await?;
-            Address::Domain(String::from_utf8_lossy(&b).into_owned())
-        }
-        3 => {
-            let mut b = [0u8; 16];
-            reader.read_exact(&mut b).await?;
-            Address::Ipv6(Ipv6Addr::from(b))
-        }
-        t => return Err(Error::Proxy(format!("address: unknown type {t}"))),
-    };
-    let uuid_str = uuid::Uuid::from_bytes(uuid).to_string();
-    if !ctx.users.read().await.contains_key(&uuid_str) {
-        return Err(Error::Proxy(format!("vless: unknown user {uuid_str}")));
-    }
-    if command != VlessCommand::Tcp {
-        return Err(Error::Proxy("vless: only TCP is implemented (no UDP/Mux yet)".into()));
-    }
-    // XTLS Vision: the node flow and the client flow must agree,
-    // and Vision only works over raw TCP under TLS/REALITY (xray:
-    // "XTLS only supports TLS and REALITY directly for now").
-    let node_vision = crate::vision::is_vision_flow(&ctx.flow);
-    let client_vision = crate::vision::is_vision_flow(&client_flow);
-    if node_vision && !client_vision {
-        return Err(Error::Proxy(
-            "vless: node requires xtls-rprx-vision but the client did not request it".into(),
-        ));
-    }
-    if client_vision && !node_vision {
-        return Err(Error::Proxy(
-            "vless: client requested xtls-rprx-vision but the node has no flow configured".into(),
-        ));
-    }
-    let vision = node_vision && client_vision;
-    if vision {
-        if !ctx.is_tls {
+        if req.command != VlessCommand::Tcp {
             return Err(Error::Proxy(
-                "vless: xtls-rprx-vision requires TLS or REALITY".into(),
+                "vless: only TCP is implemented (no UDP/Mux yet)".into(),
             ));
         }
-        if ctx.network != "tcp" {
-            return Err(Error::Proxy(format!(
-                "vless: xtls-rprx-vision requires raw TCP, not {}",
-                ctx.network
-            )));
+        // XTLS Vision: the node flow and the client flow must agree,
+        // and Vision only works over raw TCP under TLS/REALITY (xray:
+        // "XTLS only supports TLS and REALITY directly for now").
+        // (The addons carry the client's flow, protobuf `Addons{Flow}`.)
+        let addons_len = prefix[17] as usize;
+        let addons = &prefix[18..18 + addons_len];
+        let client_flow = crate::vision::parse_addons_flow(addons)?;
+        let node_vision = crate::vision::is_vision_flow(&ctx.flow);
+        let client_vision = crate::vision::is_vision_flow(&client_flow);
+        if node_vision && !client_vision {
+            return Err(Error::Proxy(
+                "vless: node requires xtls-rprx-vision but the client did not request it".into(),
+            ));
         }
-    }
-    let addr = address.resolve(port).await?;
-    let mut upstream = TcpStream::connect(addr).await?;
-    write_half.write_all(&vless_response_header()).await?;
-    let key = crate::node::user_tag(&ctx.tag, &uuid_str);
-    let bucket = ctx.bucket_for(&uuid_str).await;
-    // Bytes already buffered past the header belong to the first
-    // data packet. Vision clients pad that packet (UUID prefix +
-    // length-prefixed blocks); the unpadder strips the padding
-    // before the bytes reach the upstream, so the relay itself is
-    // the same direct copy as for plain VLESS. Non-Vision clients
-    // send raw bytes, replayed as-is.
-    let extra = reader.buffer().to_vec();
-    if vision {
-        let prefixed = crate::transport::PrefixedStream::new(extra, reader.into_inner());
-        let unpadded = crate::vision::VisionUnpadReader::new(prefixed, uuid);
-        let client = crate::transport::SplitStream::new(unpadded, write_half);
-        relay(client, upstream, &key, &ctx.traffic, bucket).await;
-    } else {
-        if !extra.is_empty() {
-            upstream.write_all(&extra).await?;
+        if client_vision && !node_vision {
+            return Err(Error::Proxy(
+                "vless: client requested xtls-rprx-vision but the node has no flow configured"
+                    .into(),
+            ));
         }
-        let client = crate::transport::SplitStream::new(reader.into_inner(), write_half);
-        relay(client, upstream, &key, &ctx.traffic, bucket).await;
-    }
-    Ok(())
+        let vision = node_vision && client_vision;
+        if vision {
+            if !ctx.is_tls {
+                return Err(Error::Proxy(
+                    "vless: xtls-rprx-vision requires TLS or REALITY".into(),
+                ));
+            }
+            if ctx.network != "tcp" {
+                return Err(Error::Proxy(format!(
+                    "vless: xtls-rprx-vision requires raw TCP, not {}",
+                    ctx.network
+                )));
+            }
+        }
+        let addr = req.address.resolve(req.port).await?;
+        let mut upstream = TcpStream::connect(addr).await?;
+        // Bytes already read past the header belong to the first
+        // data packet. Vision clients pad that packet (UUID prefix +
+        // length-prefixed blocks); the unpadder strips the padding
+        // before the bytes reach the upstream, so the relay itself is
+        // the same direct copy as for plain VLESS. Non-Vision clients
+        // send raw bytes, replayed as-is.
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        write_half.write_all(&vless_response_header()).await?;
+        let key = crate::node::user_tag(&ctx.tag, &uuid_str);
+        let bucket = ctx.bucket_for(&uuid_str).await;
+        let extra = prefix[header_len..].to_vec();
+        if vision {
+            let prefixed = crate::transport::PrefixedStream::new(extra, read_half);
+            let unpadded = crate::vision::VisionUnpadReader::new(prefixed, req.uuid);
+            let client = crate::transport::SplitStream::new(unpadded, write_half);
+            relay(client, upstream, &key, &ctx.traffic, bucket).await;
+        } else {
+            if !extra.is_empty() {
+                upstream.write_all(&extra).await?;
+            }
+            let client = crate::transport::SplitStream::new(read_half, write_half);
+            relay(client, upstream, &key, &ctx.traffic, bucket).await;
+        }
+        Ok(())
     }
 }
 
@@ -558,87 +610,75 @@ impl VlessHandler {
 pub struct TrojanHandler;
 
 impl InboundHandler for TrojanHandler {
-    fn handle<S>(&self, stream: S, ctx: Arc<InboundCtx>) -> impl std::future::Future<Output = Result<(), Error>> + Send
+    fn handle<S>(
+        &self,
+        stream: S,
+        ctx: Arc<InboundCtx>,
+        meta: &ConnMeta,
+    ) -> impl std::future::Future<Output = Result<(), Error>> + Send
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        self.handle_trojan(stream, ctx)
+        self.handle_trojan(stream, ctx, meta)
     }
 }
 
 impl TrojanHandler {
-    async fn handle_trojan<S>(&self, stream: S, ctx: Arc<InboundCtx>) -> Result<(), Error>
+    async fn handle_trojan<S>(
+        &self,
+        mut stream: S,
+        ctx: Arc<InboundCtx>,
+        meta: &ConnMeta,
+    ) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-    let mut reader = BufReader::new(stream);
-    let mut pw = [0u8; 56];
-    reader.read_exact(&mut pw).await?;
-    let mut crlf = [0u8; 2];
-    reader.read_exact(&mut crlf).await?;
-    if crlf != *b"\r\n" {
-        return Err(Error::Proxy("trojan: missing CRLF after password".into()));
-    }
-    let password_hex = String::from_utf8_lossy(&pw).into_owned();
-    let mut cmd = [0u8; 1];
-    reader.read_exact(&mut cmd).await?;
-    if cmd[0] != 1 && cmd[0] != 3 {
-        return Err(Error::Proxy(format!("trojan: unknown command {}", cmd[0])));
-    }
-    let mut atype = [0u8; 1];
-    reader.read_exact(&mut atype).await?;
-    let address = match atype[0] {
-        1 => {
-            let mut b = [0u8; 4];
-            reader.read_exact(&mut b).await?;
-            Address::Ipv4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))
+        // Like VLESS: read the first packet into a prefix and parse
+        // from it, so a bad password / malformed header can fall back
+        // with the whole first packet intact.
+        let (prefix, parsed) = crate::fallback::read_first_packet(&mut stream, |buf| {
+            parse_trojan_request(buf).map(|req| req.header_len)
+        })
+        .await;
+        let header_len = match parsed {
+            Ok(n) => n,
+            Err(e) => return maybe_fallback(stream, prefix, &ctx, meta, e).await,
+        };
+        let req = parse_trojan_request(&prefix)?;
+        debug_assert_eq!(req.header_len, header_len);
+        // Password is the user's UUID (Go trojan account: Password = uuid).
+        let uuid = ctx
+            .users
+            .read()
+            .await
+            .keys()
+            .find(|u| trojan_password_matches(&req.password_hex, u))
+            .cloned();
+        let Some(uuid_str) = uuid else {
+            return maybe_fallback(
+                stream,
+                prefix,
+                &ctx,
+                meta,
+                Error::Proxy("trojan: unknown user".into()),
+            )
+            .await;
+        };
+        if req.command != 1 {
+            return Err(Error::Proxy(
+                "trojan: only CONNECT is implemented (no UDP)".into(),
+            ));
         }
-        2 => {
-            let mut l = [0u8; 1];
-            reader.read_exact(&mut l).await?;
-            let mut b = vec![0u8; l[0] as usize];
-            reader.read_exact(&mut b).await?;
-            Address::Domain(String::from_utf8_lossy(&b).into_owned())
+        let addr = req.address.resolve(req.port).await?;
+        let mut upstream = TcpStream::connect(addr).await?;
+        let extra = prefix[header_len..].to_vec();
+        if !extra.is_empty() {
+            upstream.write_all(&extra).await?;
         }
-        3 => {
-            let mut b = [0u8; 16];
-            reader.read_exact(&mut b).await?;
-            Address::Ipv6(Ipv6Addr::from(b))
-        }
-        t => return Err(Error::Proxy(format!("address: unknown type {t}"))),
-    };
-    let mut port_b = [0u8; 2];
-    reader.read_exact(&mut port_b).await?;
-    let port = u16::from_be_bytes(port_b);
-    reader.read_exact(&mut crlf).await?;
-    if crlf != *b"\r\n" {
-        return Err(Error::Proxy("trojan: missing CRLF after address".into()));
-    }
-    // Password is the user's UUID (Go trojan account: Password = uuid).
-    let uuid = ctx
-        .users
-        .read()
-        .await
-        .keys()
-        .find(|u| trojan_password_matches(&password_hex, u))
-        .cloned();
-    let Some(uuid_str) = uuid else {
-        return Err(Error::Proxy("trojan: unknown user".into()));
-    };
-    if cmd[0] != 1 {
-        return Err(Error::Proxy("trojan: only CONNECT is implemented (no UDP)".into()));
-    }
-    let addr = address.resolve(port).await?;
-    let mut upstream = TcpStream::connect(addr).await?;
-    let extra = reader.buffer().to_vec();
-    if !extra.is_empty() {
-        upstream.write_all(&extra).await?;
-    }
-    let stream = reader.into_inner();
-    let key = crate::node::user_tag(&ctx.tag, &uuid_str);
-    let bucket = ctx.bucket_for(&uuid_str).await;
-    relay(stream, upstream, &key, &ctx.traffic, bucket).await;
-    Ok(())
+        let key = crate::node::user_tag(&ctx.tag, &uuid_str);
+        let bucket = ctx.bucket_for(&uuid_str).await;
+        relay(stream, upstream, &key, &ctx.traffic, bucket).await;
+        Ok(())
     }
 }
 
@@ -693,6 +733,16 @@ fn handler_for(protocol: &str, ctx: &Arc<InboundCtx>) -> Result<Handler, Error> 
 /// and never a fallback to plain TCP: a client that cannot
 /// complete TLS must not get the protocol in the clear. (REALITY
 /// is the exception: its *own* fallback to `dest` is the point.)
+/// After a successful TLS/REALITY handshake the connection's SNI
+/// (and, for gRPC, the negotiated ALPN) is captured into a
+/// `ConnMeta` and threaded through the transport to the handler,
+/// so the VLESS/Trojan handlers can route failed connections to
+/// the SNI fallback destination (see `fallback.rs`). rustls 0.23
+/// exposes no server-side negotiated-ALPN accessor, so the ALPN
+/// is derived from the transport instead: only gRPC negotiates
+/// one (`h2`), and gRPC never falls back (fallbacks are TCP+TLS
+/// only), so the approximation is exact wherever fallback can
+/// fire.
 pub async fn serve(
     protocol: &str,
     listener: TcpListener,
@@ -702,18 +752,38 @@ pub async fn serve(
 ) -> Result<(), Error> {
     let handler = handler_for(protocol, &ctx)?;
     let proto = protocol.to_string();
+    // Negotiated ALPN, derived from the transport (see the doc
+    // comment above): gRPC negotiates `h2`, everything else
+    // negotiates nothing on this server.
+    let alpn = if matches!(transport.kind, crate::transport::NetworkKind::Grpc(_)) {
+        Some("h2".to_string())
+    } else {
+        None
+    };
     loop {
         let (stream, peer) = listener.accept().await?;
+        let local = stream.local_addr().ok();
         let ctx = Arc::clone(&ctx);
         let transport = Arc::clone(&transport);
         let proto = proto.clone();
         let security = security.clone();
+        let alpn = alpn.clone();
         // `Handler` is `Clone` (not `Copy` — the Shadowsocks
         // variant holds an `Arc`); one clone per connection.
         let handler = handler.clone();
         tokio::spawn(async move {
+            let meta_plain = ConnMeta {
+                sni: None,
+                alpn: alpn.clone(),
+                peer: Some(peer),
+                local,
+            };
             let result = match security {
-                Security::Plain => transport.serve_stream(stream, ctx, handler).await,
+                Security::Plain => {
+                    transport
+                        .serve_stream(stream, ctx, handler, &meta_plain)
+                        .await
+                }
                 Security::Tls(acceptor) => {
                     let tls_stream = match acceptor.accept(stream).await {
                         Ok(s) => s,
@@ -722,20 +792,34 @@ pub async fn serve(
                             return;
                         }
                     };
-                    transport.serve_stream(tls_stream, ctx, handler).await
+                    let meta = ConnMeta {
+                        sni: tls_stream.get_ref().1.server_name().map(str::to_string),
+                        alpn,
+                        peer: Some(peer),
+                        local,
+                    };
+                    transport
+                        .serve_stream(tls_stream, ctx, handler, &meta)
+                        .await
                 }
-                Security::Reality(cfg) => {
-                    match crate::reality::accept(stream, &cfg).await {
-                        Ok(crate::reality::RealityAccept::Proxied(tls_stream)) => {
-                            transport.serve_stream(*tls_stream, ctx, handler).await
-                        }
-                        Ok(crate::reality::RealityAccept::Fallback) => Ok(()),
-                        Err(e) => {
-                            tracing::debug!(error = %e, peer = %peer, protocol = %proto, "REALITY accept failed");
-                            return;
-                        }
+                Security::Reality(cfg) => match crate::reality::accept(stream, &cfg).await {
+                    Ok(crate::reality::RealityAccept::Proxied(tls_stream)) => {
+                        let meta = ConnMeta {
+                            sni: tls_stream.get_ref().1.server_name().map(str::to_string),
+                            alpn,
+                            peer: Some(peer),
+                            local,
+                        };
+                        transport
+                            .serve_stream(*tls_stream, ctx, handler, &meta)
+                            .await
                     }
-                }
+                    Ok(crate::reality::RealityAccept::Fallback) => Ok(()),
+                    Err(e) => {
+                        tracing::debug!(error = %e, peer = %peer, protocol = %proto, "REALITY accept failed");
+                        return;
+                    }
+                },
             };
             if let Err(e) = result {
                 tracing::debug!(error = %e, protocol = %proto, "connection failed");
@@ -903,8 +987,8 @@ mod tests {
     #[tokio::test]
     async fn tls_inbound_serves_vless() {
         // Self-signed cert via rcgen, loaded through tls.rs.
-        let dir = std::env::temp_dir()
-            .join(format!("v2node-tls-proxy-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("v2node-tls-proxy-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("rcgen self-signed cert");
@@ -912,11 +996,9 @@ mod tests {
         let key_path = dir.join("key.pem");
         std::fs::write(&cert_path, certified.cert.pem()).unwrap();
         std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
-        let server_config = crate::tls::load_server_config(
-            cert_path.to_str().unwrap(),
-            key_path.to_str().unwrap(),
-        )
-        .unwrap();
+        let server_config =
+            crate::tls::load_server_config(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
+                .unwrap();
         let acceptor = TlsAcceptor::from(server_config);
 
         // Echo upstream (the VLESS target).
@@ -948,6 +1030,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -961,7 +1044,9 @@ mod tests {
             let mut raw = TcpStream::connect(("127.0.0.1", inbound_port))
                 .await
                 .unwrap();
-            raw.write_all(b"this is not a TLS ClientHello").await.unwrap();
+            raw.write_all(b"this is not a TLS ClientHello")
+                .await
+                .unwrap();
             drop(raw);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -995,6 +1080,216 @@ mod tests {
         let mut buf = [0u8; 5];
         tls.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end: a TLS VLESS connection with an unknown UUID is
+    /// forwarded to the fallback dest with its decrypted bytes
+    /// verbatim — and a valid UUID still reaches the proxy path
+    /// (covered by `tls_inbound_serves_vless`).
+    #[tokio::test]
+    async fn tls_inbound_falls_back_on_unknown_uuid() {
+        // Web server first, so the router can point at it.
+        let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = web.local_addr().unwrap().port();
+        let (web_tx, web_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = web.accept().await.unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).await.unwrap();
+            let _ = web_tx.send(got);
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("v2node-tls-fallback-uuid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("rcgen self-signed cert");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, certified.cert.pem()).unwrap();
+        std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+        let server_config =
+            crate::tls::load_server_config(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
+                .unwrap();
+        let acceptor = TlsAcceptor::from(server_config);
+
+        let uuid_str = "00112233-4455-6677-8899-aabbccddeeff".to_string();
+        let mut users = HashMap::new();
+        users.insert(uuid_str.clone(), 1i64);
+        let router =
+            crate::fallback::FallbackRouter::catch_all(&format!("127.0.0.1:{web_port}")).unwrap();
+        let ctx = Arc::new(InboundCtx {
+            users: Arc::new(tokio::sync::RwLock::new(users)),
+            traffic: Arc::new(TrafficCounter::new()),
+            limiters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            tag: "test".to_string(),
+            vmess_replay: Arc::new(std::sync::Mutex::new(crate::vmess::VmessReplay::default())),
+            shadowsocks: None,
+            flow: String::new(),
+            is_tls: true,
+            network: "tcp".to_string(),
+            fallbacks: Some(router),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inbound_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = serve_tls_inbound("vless", listener, acceptor, ctx).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // TLS client with an UNKNOWN uuid + payload.
+        let client_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", inbound_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        let mut header = vec![0u8];
+        // Unknown UUID: all zeros.
+        header.extend_from_slice(&[0u8; 16]);
+        header.push(0); // no addons
+        header.push(1); // TCP
+        header.extend_from_slice(&443u16.to_be_bytes());
+        header.push(1); // ipv4
+        header.extend_from_slice(&[127, 0, 0, 1]);
+        header.extend_from_slice(b"hello");
+        tls.write_all(&header).await.unwrap();
+        tls.flush().await.unwrap();
+        // No VLESS response header: the connection is forwarded,
+        // not proxied. Close so the fallback relay finishes.
+        drop(tls);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), web_rx)
+            .await
+            .expect("fallback dest never received bytes")
+            .unwrap();
+        assert_eq!(
+            got, header,
+            "fallback must forward the decrypted first packet verbatim"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SNI routing: the rule for `example.com` and the default
+    /// rule forward to different dests.
+    #[tokio::test]
+    async fn tls_inbound_fallback_routing_by_sni() {
+        async fn start_web() -> (u16, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+            let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = web.local_addr().unwrap().port();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let (mut stream, _) = web.accept().await.unwrap();
+                let mut got = Vec::new();
+                stream.read_to_end(&mut got).await.unwrap();
+                let _ = tx.send(got);
+            });
+            (port, rx)
+        }
+        let (web_a_port, web_a_rx) = start_web().await;
+        let (web_b_port, web_b_rx) = start_web().await;
+
+        let dir =
+            std::env::temp_dir().join(format!("v2node-tls-fallback-sni-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "example.com".to_string(),
+        ])
+        .expect("rcgen self-signed cert");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, certified.cert.pem()).unwrap();
+        std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+        let server_config =
+            crate::tls::load_server_config(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
+                .unwrap();
+        let acceptor = TlsAcceptor::from(server_config);
+
+        let uuid_str = "00112233-4455-6677-8899-aabbccddeeff".to_string();
+        let mut users = HashMap::new();
+        users.insert(uuid_str.clone(), 1i64);
+        let configs = vec![
+            crate::fallback::FallbackConfig {
+                name: "example.com".to_string(),
+                dest: serde_json::Value::String(format!("127.0.0.1:{web_a_port}")),
+                ..Default::default()
+            },
+            crate::fallback::FallbackConfig {
+                name: String::new(),
+                dest: serde_json::Value::String(format!("127.0.0.1:{web_b_port}")),
+                ..Default::default()
+            },
+        ];
+        let router = crate::fallback::FallbackRouter::from_config(&configs).unwrap();
+        let ctx = Arc::new(InboundCtx {
+            users: Arc::new(tokio::sync::RwLock::new(users)),
+            traffic: Arc::new(TrafficCounter::new()),
+            limiters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            tag: "test".to_string(),
+            vmess_replay: Arc::new(std::sync::Mutex::new(crate::vmess::VmessReplay::default())),
+            shadowsocks: None,
+            flow: String::new(),
+            is_tls: true,
+            network: "tcp".to_string(),
+            fallbacks: Some(router),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inbound_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = serve_tls_inbound("vless", listener, acceptor, ctx).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let client_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        // Two bad-UUID connections, one per SNI.
+        for (sni, payload) in [
+            ("example.com", b"for-a".as_slice()),
+            ("other.com", b"for-b".as_slice()),
+        ] {
+            let server_name = rustls::pki_types::ServerName::try_from(sni).unwrap();
+            let tcp = TcpStream::connect(("127.0.0.1", inbound_port))
+                .await
+                .unwrap();
+            let mut tls = connector.connect(server_name, tcp).await.unwrap();
+            let mut header = vec![0u8];
+            header.extend_from_slice(&[0u8; 16]); // unknown UUID
+            header.push(0);
+            header.push(1);
+            header.extend_from_slice(&443u16.to_be_bytes());
+            header.push(1);
+            header.extend_from_slice(&[127, 0, 0, 1]);
+            header.extend_from_slice(payload);
+            tls.write_all(&header).await.unwrap();
+            tls.flush().await.unwrap();
+            drop(tls);
+        }
+        let got_a = tokio::time::timeout(std::time::Duration::from_secs(5), web_a_rx)
+            .await
+            .expect("example.com dest never received bytes")
+            .unwrap();
+        let got_b = tokio::time::timeout(std::time::Duration::from_secs(5), web_b_rx)
+            .await
+            .expect("default dest never received bytes")
+            .unwrap();
+        assert!(
+            got_a.ends_with(b"for-a"),
+            "SNI example.com must go to dest A: {got_a:?}"
+        );
+        assert!(
+            got_b.ends_with(b"for-b"),
+            "SNI other.com must go to the default dest: {got_b:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

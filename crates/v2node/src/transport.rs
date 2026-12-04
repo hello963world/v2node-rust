@@ -35,10 +35,16 @@
 //!   would prefer h2 falls back to HTTP/1.1; that works for direct
 //!   connections (chunked streaming), but a CDN that requires h2 for
 //!   streaming bodies may reject `stream-up`/`stream-one` — use
-//!   `packet-up` there. XMUX, `downloadSettings`, padding *validation*
-//!   and the `header`/`query`/`cookie` placements for session id / seq
-//!   are not implemented (path placement only; padding headers are
-//!   accepted and ignored).
+//!   `packet-up` there. `downloadSettings` and XMUX are client-side
+//!   only (a separate download transport / connection-pool policy;
+//!   from the server they are just more GETs against the same session
+//!   namespace, which the keep-alive loop already serves), so there
+//!   is nothing for the server to implement for them. Session id /
+//!   seq are accepted in any placement — path (default), query
+//!   (`x_session`/`x_seq`), header (`X-Session`/`X-Seq`) or cookie
+//!   (`x_session`/`x_seq`) — with the xray default keys; the server
+//!   is never told the placement. Padding *validation* is not
+//!   implemented (padding headers are accepted and ignored).
 //! * gRPC `multiMode` (`TunMulti`) is rejected; only `Tun` is served.
 //! * WebSocket/HTTPUpgrade early data (`ed`) is supported through the
 //!   standard headers/body; the `Sec-WebSocket-Protocol` value is
@@ -185,23 +191,29 @@ impl Transport {
     /// For stream transports this runs one proxy connection; for
     /// multiplexing transports (gRPC, XHTTP) it runs the connection's
     /// whole multiplexing loop and returns when that connection ends.
-    pub async fn serve_stream<S>(&self, stream: S, ctx: Arc<InboundCtx>, handler: Handler) -> Result<(), Error>
+    pub async fn serve_stream<S>(
+        &self,
+        stream: S,
+        ctx: Arc<InboundCtx>,
+        handler: Handler,
+        meta: &crate::fallback::ConnMeta,
+    ) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         match &self.kind {
-            NetworkKind::Tcp => handler.handle(stream, ctx).await,
+            NetworkKind::Tcp => handler.handle(stream, ctx, meta).await,
             NetworkKind::Ws(cfg) => {
                 let ws = ws::accept(stream, cfg).await?;
-                handler.handle(ws, ctx).await
+                handler.handle(ws, ctx, meta).await
             }
             NetworkKind::HttpUpgrade(cfg) => {
                 let raw = httpupgrade::accept(stream, cfg).await?;
-                handler.handle(raw, ctx).await
+                handler.handle(raw, ctx, meta).await
             }
-            NetworkKind::Grpc(cfg) => grpc::serve(stream, cfg, ctx, handler).await,
+            NetworkKind::Grpc(cfg) => grpc::serve(stream, cfg, ctx, handler, meta).await,
             NetworkKind::Xhttp(cfg) => {
-                xhttp::serve(stream, cfg, Arc::clone(&self.xhttp), ctx, handler).await
+                xhttp::serve(stream, cfg, Arc::clone(&self.xhttp), ctx, handler, meta).await
             }
         }
     }
@@ -752,8 +764,7 @@ mod ws {
         // Sec-WebSocket-Protocol when the path carries `?ed=<n>`.
         let mut early_data = Vec::new();
         if let Some(proto) = head.header("sec-websocket-protocol") {
-            if let Ok(bytes) =
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(proto.trim())
+            if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(proto.trim())
             {
                 early_data = bytes;
             }
@@ -780,12 +791,19 @@ mod ws {
     ///
     /// Reads return binary-message payloads (leftovers are buffered
     /// between reads); text frames are rejected — proxy data is binary.
-    /// Writes send one binary message per write. Ping is answered by
+    /// Writes send one binary message per write, flushed immediately
+    /// (tungstenite buffers frames until `flush()`, so `poll_write`
+    /// flushes after every `start_send` — otherwise nothing would
+    /// reach the peer until the connection ends). Ping is answered by
     /// tungstenite; a Close frame ends the stream (EOF).
     pub struct WsByteStream<S> {
         ws: WebSocketStream<S>,
         /// Early-data bytes (or the tail of a message) not yet emitted.
         pending: std::collections::VecDeque<u8>,
+        /// A frame was handed to tungstenite but its flush has not
+        /// finished yet (see `poll_write`): the next poll must resume
+        /// the flush, never re-send the frame.
+        write_flushing: bool,
     }
 
     impl<S> WsByteStream<S> {
@@ -793,6 +811,7 @@ mod ws {
             Self {
                 ws,
                 pending: early_data.into(),
+                write_flushing: false,
             }
         }
 
@@ -856,6 +875,24 @@ mod ws {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
+            // Drive a previously-started flush to completion before
+            // sending anything new: if `poll_write` returns
+            // `Pending` after `start_send`, the caller retries the
+            // same write, so re-sending here would duplicate the
+            // frame on the wire.
+            if self.write_flushing {
+                return match self.ws.poll_flush_unpin(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.write_flushing = false;
+                        Poll::Ready(Ok(buf.len()))
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.write_flushing = false;
+                        Poll::Ready(Err(io::Error::other(e)))
+                    }
+                    Poll::Pending => Poll::Pending,
+                };
+            }
             match self.ws.poll_ready_unpin(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => {
@@ -867,15 +904,40 @@ mod ws {
                 .ws
                 .start_send_unpin(Message::Binary(buf.to_vec().into()))
             {
-                Ok(()) => Poll::Ready(Ok(buf.len())),
-                Err(e) => Poll::Ready(Err(io::Error::other(e))),
+                Ok(()) => {}
+                Err(e) => return Poll::Ready(Err(io::Error::other(e))),
+            }
+            // tungstenite's `write` only encodes the frame into its
+            // internal out-buffer — small frames never reach the
+            // socket on their own, only an explicit `flush()` sends
+            // them. Without flushing here, `write_all` (the VLESS
+            // response header, every relayed chunk) would sit
+            // buffered until the connection ends and the client
+            // would see nothing. Flush per write so a WS write has
+            // the same prompt-delivery semantics as a TCP write;
+            // one binary message per write is the framing anyway.
+            self.write_flushing = true;
+            match self.ws.poll_flush_unpin(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.write_flushing = false;
+                    Poll::Ready(Ok(buf.len()))
+                }
+                Poll::Ready(Err(e)) => {
+                    self.write_flushing = false;
+                    Poll::Ready(Err(io::Error::other(e)))
+                }
+                Poll::Pending => Poll::Pending,
             }
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             match self.ws.poll_flush_unpin(cx) {
-                Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+                Poll::Ready(Ok(())) => {
+                    self.write_flushing = false;
+                    Poll::Ready(Ok(()))
+                }
                 Poll::Ready(Err(e)) => {
+                    self.write_flushing = false;
                     Poll::Ready(Err(io::Error::other(e)))
                 }
                 Poll::Pending => Poll::Pending,
@@ -885,9 +947,7 @@ mod ws {
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             match self.ws.poll_close_unpin(cx) {
                 Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-                Poll::Ready(Err(e)) => {
-                    Poll::Ready(Err(io::Error::other(e)))
-                }
+                Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::other(e))),
                 Poll::Pending => Poll::Pending,
             }
         }
@@ -1005,10 +1065,7 @@ mod httpupgrade {
     /// as the request body; that body is replayed as the stream prefix.
     /// (This matches xray's `httpupgrade.Config.Ed` behaviour of
     /// carrying the first packet in the upgrade request.)
-    pub async fn accept<S>(
-        stream: S,
-        cfg: &HttpUpgradeConfig,
-    ) -> Result<PrefixedStream<S>, Error>
+    pub async fn accept<S>(stream: S, cfg: &HttpUpgradeConfig) -> Result<PrefixedStream<S>, Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
@@ -1195,7 +1252,9 @@ mod grpc {
                 return Ok(());
             }
             if buf[0] != 0 {
-                return Err(Error::Proxy("grpc: compressed message not supported".into()));
+                return Err(Error::Proxy(
+                    "grpc: compressed message not supported".into(),
+                ));
             }
             let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
             if buf.len() < 5 + msg_len {
@@ -1420,10 +1479,7 @@ mod grpc {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<io::Result<()>> {
+        fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             if !self.trailers_sent {
                 self.trailers_sent = true;
                 let mut trailers = http::HeaderMap::new();
@@ -1443,6 +1499,7 @@ mod grpc {
         cfg: &GrpcConfig,
         ctx: Arc<InboundCtx>,
         handler: Handler,
+        meta: &crate::fallback::ConnMeta,
     ) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -1504,8 +1561,9 @@ mod grpc {
             let ctx = Arc::clone(&ctx);
             // `Handler` is `Clone` (not `Copy`); one clone per stream.
             let handler = handler.clone();
+            let meta = meta.clone();
             tokio::spawn(async move {
-                if let Err(e) = handler.handle(grpc_stream, ctx).await {
+                if let Err(e) = handler.handle(grpc_stream, ctx, &meta).await {
                     tracing::debug!(error = %e, "grpc: connection failed");
                 }
             });
@@ -1605,6 +1663,7 @@ mod grpc {
                 flow: String::new(),
                 is_tls: false,
                 network: "grpc".to_string(),
+                fallbacks: None,
             });
             let cfg = GrpcConfig {
                 service_name: "GunService".to_string(),
@@ -1612,12 +1671,18 @@ mod grpc {
             let handler = Handler::Vless(VlessHandler);
             let (client_side, server_side) = tokio::io::duplex(1 << 20);
             let server_task = tokio::spawn(async move {
-                let _ = serve(server_side, &cfg, ctx, handler).await;
+                let _ = serve(
+                    server_side,
+                    &cfg,
+                    ctx,
+                    handler,
+                    &crate::fallback::ConnMeta::empty(),
+                )
+                .await;
             });
 
             // h2 client.
-            let (send_request, connection) =
-                h2::client::handshake(client_side).await.unwrap();
+            let (send_request, connection) = h2::client::handshake(client_side).await.unwrap();
             tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -1629,15 +1694,14 @@ mod grpc {
                 .header("te", "trailers")
                 .body(())
                 .unwrap();
-            let (response, mut send_stream) =
-                send_request.send_request(request, false).unwrap();
+            let (response, mut send_stream) = send_request.send_request(request, false).unwrap();
 
             // VLESS header for the echo upstream + "hello", in one
             // gRPC frame; end-of-stream so the relay can finish.
             let mut vless = vec![0u8];
             vless.extend_from_slice(&[
-                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                0xdd, 0xee, 0xff,
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
             ]);
             vless.push(0); // no addons
             vless.push(1); // TCP
@@ -1975,9 +2039,7 @@ mod xhttp {
             let mut tx = match self.session.download_tx.lock() {
                 Ok(tx) => tx,
                 Err(_) => {
-                    return Poll::Ready(Err(io::Error::other(
-                        "xhttp: download channel poisoned",
-                    )));
+                    return Poll::Ready(Err(io::Error::other("xhttp: download channel poisoned")));
                 }
             };
             // Backpressured send: `poll_ready_unpin` waits for channel
@@ -2008,10 +2070,7 @@ mod xhttp {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             // Closing the write side ends the download: mark the session
             // closed so the GET/stream-one response loop finishes.
             self.session.close();
@@ -2063,6 +2122,7 @@ mod xhttp {
         registry: Arc<Registry>,
         ctx: Arc<InboundCtx>,
         handler: Handler,
+        meta: &crate::fallback::ConnMeta,
     ) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -2084,7 +2144,7 @@ mod xhttp {
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Err(Error::Proxy("xhttp: idle connection timeout".into())),
             };
-            match handle_request(head, reader, writer, cfg, &registry, &ctx, &handler).await {
+            match handle_request(head, reader, writer, cfg, &registry, &ctx, &handler, meta).await {
                 Ok(Flow::Continue {
                     reader: r,
                     writer: w,
@@ -2105,8 +2165,40 @@ mod xhttp {
         }
     }
 
+    /// First value of `key` in the request's query string
+    /// (`?k=v&...`). No percent-decoding: session ids and seqs are
+    /// plain ASCII, as xray sends them.
+    fn query_param(head: &HttpHead, key: &str) -> Option<String> {
+        head.query().split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if k == key {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// First value of `key` in the `Cookie` header (`k=v; k=v`).
+    fn cookie_param(head: &HttpHead, key: &str) -> Option<String> {
+        let cookies = head.header("cookie")?;
+        cookies.split(';').find_map(|pair| {
+            let (k, v) = pair.trim().split_once('=')?;
+            if k.trim() == key {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+    }
+
     /// Route one request. The reader/writer are passed by value and
     /// returned on `Flow::Continue` (stream-one consumes them).
+    /// (8 parameters: the request, the stream halves, the config,
+    /// the session registry, the inbound context, the handler and
+    /// the per-connection metadata — grouping them would be churn
+    /// for no benefit, so the lint is allowed here.)
+    #[allow(clippy::too_many_arguments)]
     async fn handle_request<S, W>(
         head: HttpHead,
         mut reader: BufReader<S>,
@@ -2115,6 +2207,7 @@ mod xhttp {
         registry: &Arc<Registry>,
         ctx: &Arc<InboundCtx>,
         handler: &Handler,
+        meta: &crate::fallback::ConnMeta,
     ) -> Result<Flow<S, W>, Error>
     where
         S: AsyncRead + Unpin + Send + 'static,
@@ -2131,12 +2224,20 @@ mod xhttp {
                 }
             }
         }
-        // Path: <base>/<session-id>[/<seq>]. The base is the configured
-        // path ("/" means the session id is the first segment).
+        // Session id / seq placement (xray `sessionIDPlacement` /
+        // `seqPlacement`): path (default) `<base>/<session-id>[/<seq>]`,
+        // query (`x_session`/`x_seq`), header (`X-Session`/`X-Seq`),
+        // or cookie (`x_session`/`x_seq`), with the xray default
+        // keys. The server is never told the placement, so path is
+        // tried first and the others are fallbacks. A request whose
+        // path is the bare base carries no session segment, which is
+        // only valid when the id comes from another placement.
         let path = head.path().to_string();
         let base = cfg.path.trim_start_matches('/');
         let rest = if base.is_empty() {
             path.strip_prefix('/').unwrap_or(&path).to_string()
+        } else if path == format!("/{base}") || path == format!("/{base}/") {
+            String::new()
         } else {
             match path.strip_prefix(&format!("/{base}/")) {
                 Some(r) => r.to_string(),
@@ -2148,12 +2249,25 @@ mod xhttp {
             }
         };
         let mut segments = rest.split('/');
-        let session_id = segments.next().unwrap_or("").to_string();
+        let path_session = segments.next().unwrap_or("");
+        let path_seq: Option<u64> = segments.next().and_then(|s| s.parse().ok());
+        let session_id = if !path_session.is_empty() {
+            path_session.to_string()
+        } else if let Some(v) = query_param(&head, "x_session") {
+            v
+        } else if let Some(v) = head.header("x-session") {
+            v.to_string()
+        } else {
+            cookie_param(&head, "x_session").unwrap_or_default()
+        };
         if session_id.is_empty() || session_id == "." || session_id == ".." {
             write_response_head(&mut writer, 404, "Not Found", &[("Content-Length", "0")]).await?;
             return Ok(Flow::Continue { reader, writer });
         }
-        let seq: Option<u64> = segments.next().and_then(|s| s.parse().ok());
+        let seq: Option<u64> = path_seq
+            .or_else(|| query_param(&head, "x_seq").and_then(|v| v.parse().ok()))
+            .or_else(|| head.header("x-seq").and_then(|v| v.parse().ok()))
+            .or_else(|| cookie_param(&head, "x_seq").and_then(|v| v.parse().ok()));
         let (session, created) = registry.get_or_create(&session_id).await;
         session.touch();
         if created {
@@ -2166,8 +2280,9 @@ mod xhttp {
             let ctx = Arc::clone(ctx);
             let registry = Arc::clone(registry);
             let sid = session_id.clone();
+            let meta = meta.clone();
             tokio::spawn(async move {
-                let result = handler.handle(stream, ctx).await;
+                let result = handler.handle(stream, ctx, &meta).await;
                 if let Err(e) = result {
                     tracing::debug!(error = %e, session = %sid, "xhttp: connection failed");
                 }
@@ -2184,8 +2299,13 @@ mod xhttp {
             ("POST", Some(seq)) => {
                 // packet-up upload chunk.
                 if cfg.mode == XhttpMode::StreamOne {
-                    write_response_head(&mut writer, 400, "Bad Request", &[("Content-Length", "0")])
-                        .await?;
+                    write_response_head(
+                        &mut writer,
+                        400,
+                        "Bad Request",
+                        &[("Content-Length", "0")],
+                    )
+                    .await?;
                     return Ok(Flow::Continue { reader, writer });
                 }
                 let framing = head.body_framing()?;
@@ -2365,8 +2485,7 @@ mod xhttp {
         let session_body = Arc::clone(session);
         let mut reader = reader;
         let body_task = tokio::spawn(async move {
-            let result =
-                serve_stream_upload(&mut reader, framing, &session_body).await;
+            let result = serve_stream_upload(&mut reader, framing, &session_body).await;
             if let Err(e) = result {
                 tracing::debug!(error = %e, "xhttp: stream-one upload failed");
                 session_body.close();
@@ -2408,29 +2527,16 @@ mod xhttp {
                 flow: String::new(),
                 is_tls: false,
                 network: "xhttp".to_string(),
+                fallbacks: None,
             })
         }
 
-        /// Drive one XHTTP session end-to-end over `serve()` with a
-        /// packet-up client: POST seq 0 (VLESS header + "hello"), GET
-        /// download, and check the echo comes back.
-        #[tokio::test]
-        async fn xhttp_packet_up_vless_echo() {
-            // Echo upstream (the VLESS target).
-            let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let upstream_port = upstream.local_addr().unwrap().port();
-            tokio::spawn(async move {
-                loop {
-                    let Ok((stream, _)) = upstream.accept().await else {
-                        return;
-                    };
-                    tokio::spawn(async move {
-                        let (mut r, mut w) = tokio::io::split(stream);
-                        let _ = tokio::io::copy(&mut r, &mut w).await;
-                    });
-                }
-            });
-
+        /// Drive one packet-up echo session over `serve()`: POST
+        /// the VLESS header + "hello" with `post_head`, GET the
+        /// download with `get_head`, and check the echo comes back.
+        /// The heads carry the session id / seq in whatever placement
+        /// the caller chose (path, query, header or cookie).
+        async fn packet_up_echo(post_head: &str, get_head: &str, upstream_port: u16) {
             let cfg = XhttpConfig {
                 path: "/x".to_string(),
                 mode: XhttpMode::PacketUp,
@@ -2440,19 +2546,24 @@ mod xhttp {
             let ctx = test_ctx();
             let handler = Handler::Vless(VlessHandler);
             let (client_side, server_side) = tokio::io::duplex(1 << 20);
-            let server_registry = Arc::clone(&registry);
-            let server_ctx = Arc::clone(&ctx);
             let server_task = tokio::spawn(async move {
-                let _ = serve(server_side, &cfg, server_registry, server_ctx, handler).await;
+                let _ = serve(
+                    server_side,
+                    &cfg,
+                    registry,
+                    ctx,
+                    handler,
+                    &crate::fallback::ConnMeta::empty(),
+                )
+                .await;
             });
 
             let mut client = client_side;
-            let session = "11111111-2222-3333-4444-555555555555";
             // VLESS header for the echo upstream + "hello".
             let mut vless = vec![0u8];
             vless.extend_from_slice(&[
-                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                0xdd, 0xee, 0xff,
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
             ]);
             vless.push(0); // no addons
             vless.push(1); // TCP
@@ -2461,12 +2572,8 @@ mod xhttp {
             vless.extend_from_slice(&[127, 0, 0, 1]);
             vless.extend_from_slice(b"hello");
 
-            // 1. Upload POST seq 0.
-            let post = format!(
-                "POST /x/{session}/0 HTTP/1.1\r\nHost: example.com\r\nContent-Length: {}\r\n\r\n",
-                vless.len()
-            );
-            client.write_all(post.as_bytes()).await.unwrap();
+            // 1. Upload POST.
+            client.write_all(post_head.as_bytes()).await.unwrap();
             client.write_all(&vless).await.unwrap();
             // Read the 200 response.
             let mut resp = Vec::new();
@@ -2478,15 +2585,13 @@ mod xhttp {
                     break;
                 }
             }
-            assert!(String::from_utf8(resp).unwrap().starts_with("HTTP/1.1 200"));
+            assert!(
+                String::from_utf8(resp).unwrap().starts_with("HTTP/1.1 200"),
+                "POST head: {post_head}"
+            );
 
             // 2. Download GET (on the same connection: keep-alive).
-            client
-                .write_all(
-                    format!("GET /x/{session} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes(),
-                )
-                .await
-                .unwrap();
+            client.write_all(get_head.as_bytes()).await.unwrap();
             // Response head.
             let mut resp = Vec::new();
             loop {
@@ -2523,7 +2628,77 @@ mod xhttp {
             assert_eq!(&got[..2], &[0, 0]);
             assert_eq!(&got[2..], b"hello");
             drop(client);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server_task).await;
+            // The server task lingers in the download until the
+            // session's channel closes (the handler only ends when
+            // its upload side does); the assertions above already
+            // passed, so just stop it instead of waiting out the
+            // test's old 5 s shutdown timeout per run.
+            server_task.abort();
+        }
+
+        /// Echo upstream shared by the packet-up tests.
+        async fn echo_upstream() -> u16 {
+            let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream_port = upstream.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = upstream.accept().await else {
+                        return;
+                    };
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = tokio::io::split(stream);
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                }
+            });
+            upstream_port
+        }
+
+        /// Drive one XHTTP session end-to-end over `serve()` with a
+        /// packet-up client: POST seq 0 (VLESS header + "hello"), GET
+        /// download, and check the echo comes back (path placement).
+        #[tokio::test]
+        async fn xhttp_packet_up_vless_echo() {
+            let upstream_port = echo_upstream().await;
+            let session = "11111111-2222-3333-4444-555555555555";
+            // VLESS header length: 1 + 16 + 1 + 1 + 2 + 1 + 4 + 5 = 31.
+            let post_head = format!(
+                "POST /x/{session}/0 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 31\r\n\r\n"
+            );
+            let get_head = format!("GET /x/{session} HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            packet_up_echo(&post_head, &get_head, upstream_port).await;
+        }
+
+        /// Same echo flow with the session id / seq carried in the
+        /// query, header and cookie placements instead of the path.
+        #[tokio::test]
+        async fn xhttp_packet_up_placements() {
+            let upstream_port = echo_upstream().await;
+            // Query placement: POST /x?x_session=S&x_seq=0, GET /x?x_session=S.
+            let session = "22222222-2222-3333-4444-555555555555";
+            let post_head = format!(
+                "POST /x?x_session={session}&x_seq=0 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 31\r\n\r\n"
+            );
+            let get_head =
+                format!("GET /x?x_session={session} HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            packet_up_echo(&post_head, &get_head, upstream_port).await;
+            // Header placement: X-Session / X-Seq on the bare base path.
+            let session = "33333333-2222-3333-4444-555555555555";
+            let post_head = format!(
+                "POST /x HTTP/1.1\r\nHost: example.com\r\nX-Session: {session}\r\nX-Seq: 0\r\nContent-Length: 31\r\n\r\n"
+            );
+            let get_head =
+                format!("GET /x HTTP/1.1\r\nHost: example.com\r\nX-Session: {session}\r\n\r\n");
+            packet_up_echo(&post_head, &get_head, upstream_port).await;
+            // Cookie placement: x_session / x_seq cookies.
+            let session = "44444444-2222-3333-4444-555555555555";
+            let post_head = format!(
+                "POST /x HTTP/1.1\r\nHost: example.com\r\nCookie: x_session={session}; x_seq=0\r\nContent-Length: 31\r\n\r\n"
+            );
+            let get_head = format!(
+                "GET /x HTTP/1.1\r\nHost: example.com\r\nCookie: x_session={session}\r\n\r\n"
+            );
+            packet_up_echo(&post_head, &get_head, upstream_port).await;
         }
 
         #[tokio::test]
@@ -2536,7 +2711,15 @@ mod xhttp {
             let registry = Arc::new(Registry::new());
             let (mut client, server_side) = tokio::io::duplex(4096);
             let server = tokio::spawn(async move {
-                let _ = serve(server_side, &cfg, registry, test_ctx(), Handler::Vless(VlessHandler)).await;
+                let _ = serve(
+                    server_side,
+                    &cfg,
+                    registry,
+                    test_ctx(),
+                    Handler::Vless(VlessHandler),
+                    &crate::fallback::ConnMeta::empty(),
+                )
+                .await;
             });
             client
                 .write_all(b"GET /nope HTTP/1.1\r\nHost: example.com\r\n\r\n")

@@ -11,9 +11,12 @@
 //! * No ALPN: VLESS/Trojan carry no ALPN protocol. xray only sets
 //!   ALPN for HTTP/2-style transports (`h3` for Hysteria2/TUIC);
 //!   inventing one here would break clients that negotiate none.
-//!   SNI is likewise not inspected — the single cert configured
-//!   for the node is presented for every ClientHello (xray's SNI
-//!   fallback routing is not implemented; see RUST_REWRITE_PLAN.md).
+//!   The single cert configured for the node is presented for
+//!   every ClientHello. SNI *is* inspected after the handshake,
+//!   in `proxy::serve` (via the connection's `server_name`), and
+//!   a failed VLESS/Trojan authentication is forwarded to the
+//!   SNI fallback destination when one is configured — see
+//!   `fallback.rs` (xray `fallbacks`).
 //!
 //! The cert/key files come from `NodeInfo.cert` (`cert_file` /
 //! `key_file`): `request_cert` in `node.rs` runs first, so for
@@ -103,8 +106,8 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("v2node-tls-test-{}-{name}", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("v2node-tls-test-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             Self { path }
         }
@@ -125,8 +128,7 @@ mod tests {
 
     #[test]
     fn load_fails_cleanly_on_missing_files() {
-        let err = load_server_config("/nonexistent/cert.pem", "/nonexistent/key.pem")
-            .unwrap_err();
+        let err = load_server_config("/nonexistent/cert.pem", "/nonexistent/key.pem").unwrap_err();
         assert!(matches!(err, Error::Config(_)));
         assert!(err.to_string().contains("cert.pem"));
     }
@@ -148,11 +150,7 @@ mod tests {
         let dir = TempDir::new("bad-pem");
         let cert = dir.write("cert.pem", "this is not a PEM file\n");
         let key = dir.write("key.pem", "neither is this\n");
-        let err = load_server_config(
-            cert.to_str().unwrap(),
-            key.to_str().unwrap(),
-        )
-        .unwrap_err();
+        let err = load_server_config(cert.to_str().unwrap(), key.to_str().unwrap()).unwrap_err();
         assert!(matches!(err, Error::Config(_)));
     }
 
@@ -164,11 +162,7 @@ mod tests {
         let cert = dir.write("cert.pem", &certified.cert.pem());
         // Key file exists but holds a certificate, not a key.
         let key = dir.write("key.pem", &certified.cert.pem());
-        let err = load_server_config(
-            cert.to_str().unwrap(),
-            key.to_str().unwrap(),
-        )
-        .unwrap_err();
+        let err = load_server_config(cert.to_str().unwrap(), key.to_str().unwrap()).unwrap_err();
         assert!(matches!(err, Error::Config(_)));
         assert!(err.to_string().contains("no private key"));
     }
@@ -180,11 +174,8 @@ mod tests {
             .expect("rcgen self-signed cert");
         let cert = dir.write("cert.pem", &certified.cert.pem());
         let key = dir.write("key.pem", &certified.signing_key.serialize_pem());
-        let config = load_server_config(
-            cert.to_str().unwrap(),
-            key.to_str().unwrap(),
-        )
-        .expect("generated cert/key must load");
+        let config = load_server_config(cert.to_str().unwrap(), key.to_str().unwrap())
+            .expect("generated cert/key must load");
         // No client auth, no ALPN: the proxy protocols negotiate none.
         assert!(config.alpn_protocols.is_empty());
     }

@@ -29,11 +29,20 @@
 //! (client, session id) for 2022. Each session owns a connected
 //! upstream `UdpSocket` and a task that pumps replies back;
 //! sessions die after 60 s idle. Traffic is counted per user on
-//! plaintext payload bytes (both directions), like the TCP relay.
-//! UDP is not throttled (no token bucket on this path —
-//! documented in `PHASE_SS.md`).
+//! plaintext payload bytes (both directions), like the TCP relay,
+//! and the user's speed limit is enforced the same way (the shared
+//! per-user token bucket throttles both directions, blocking —
+//! Go's dispatcher wraps both writers of every session, UDP
+//! included; only the *device* limit is exempt for plain UDP, see
+//! `AUDIT.md` §6).
+//!
+//! Note the bucket is snapshotted when the session is created —
+//! the same as the TCP relay, which clones the bucket `Arc` per
+//! connection — so a limit change on user sync applies to sessions
+//! started after it (the sync rebuilds the limiter map).
 
 use crate::error::Error;
+use crate::limiter::TokenBucket;
 use crate::proxy::{parse_vless_request, Address, InboundCtx, VlessCommand};
 use crate::shadowsocks::{
     aes_block_decrypt, aes_block_encrypt, encode_ss_address, now_unix, parse_ss_address,
@@ -603,6 +612,9 @@ impl UdpServer {
             UdpSocket::bind("[::]:0").await?
         };
         upstream.connect(target).await?;
+        // Snapshot the user's speed bucket (None = unlimited). The
+        // same bucket throttles both directions, like Go.
+        let bucket = self.ctx.bucket_for(&uuid).await;
         let (tx, rx) = mpsc::channel::<UdpPacket>(SESSION_CHANNEL);
         let id = self.state.next_session_id.fetch_add(1, Ordering::Relaxed);
         self.state
@@ -616,6 +628,7 @@ impl UdpServer {
             client,
             socket: Arc::clone(&self.socket),
             user_key: crate::node::user_tag(&self.ctx.tag, &uuid),
+            bucket,
             traffic: Arc::clone(&self.ctx.traffic),
             reply_addr,
             reply,
@@ -706,6 +719,9 @@ struct UdpSession {
     client: SocketAddr,
     socket: Arc<UdpSocket>,
     user_key: String,
+    /// Shared per-user speed bucket (None = unlimited); both
+    /// directions throttle on it, like Go's dispatcher.
+    bucket: Option<Arc<TokenBucket>>,
     traffic: Arc<TrafficCounter>,
     reply_addr: Option<(Address, u16)>,
     reply: ReplyCrypto,
@@ -732,6 +748,11 @@ impl UdpSession {
                             seen_packet_ids.clear();
                         }
                     }
+                    // Blocking speed throttle on the plaintext
+                    // payload, like the TCP relay (both directions
+                    // share the one per-user bucket).
+                    crate::limiter::wait_for_tokens(&self.bucket, pkt.payload.len() as u64)
+                        .await;
                     if self.upstream.send(&pkt.payload).await.is_err() {
                         break;
                     }
@@ -744,6 +765,9 @@ impl UdpSession {
                     };
                     idle.as_mut().reset(tokio::time::Instant::now() + UDP_IDLE_TIMEOUT);
                     self.traffic.rx(&self.user_key, n as u64);
+                    // Throttle on the plaintext payload length, like
+                    // the TCP relay throttles on plaintext chunks.
+                    crate::limiter::wait_for_tokens(&self.bucket, n as u64).await;
                     let (addr, port) = match &self.reply_addr {
                         Some((a, p)) => (a.clone(), *p),
                         // Raw (VLESS): no address in the reply; the
@@ -791,6 +815,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         })
     }
 
@@ -861,6 +886,59 @@ mod tests {
 
         let out = traffic.take_reportable(0, |_| 1);
         assert_eq!(out, vec![(1, 10, 10)]); // "hello"+"world" each way
+    }
+
+    /// The per-user speed bucket throttles UDP both ways on the one
+    /// shared bucket (Go dispatcher parity): with a 1000 B/s bucket
+    /// a 1200-byte datagram needs ~200 ms up and ~1200 ms down, so
+    /// the round trip takes well over a second instead of ~0 ms.
+    #[tokio::test]
+    #[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+    async fn vless_udp_is_throttled() {
+        use crate::limiter::UserLimiter;
+        let echo_port = echo_udp().await;
+        let uuid_str = "00112233-4455-6677-8899-aabbccddeeff".to_string();
+        let ctx = test_ctx(vec![(uuid_str.clone(), 1)], None);
+        // Give the user a 1000 B/s bucket (the panel's Mbps field
+        // cannot express a sub-Mbps rate, so swap the bucket in).
+        let limiter = Arc::new(UserLimiter::new(1, 1, 0));
+        *limiter.bucket.lock().unwrap() = Some(Arc::new(TokenBucket::new(1000, 1000)));
+        ctx.limiters.write().await.insert(
+            crate::node::user_tag("test", &uuid_str),
+            Arc::clone(&limiter),
+        );
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_port = server_sock.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = serve_udp_inbound("vless", server_sock, ctx).await;
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = SocketAddr::from(([127, 0, 0, 1], server_port));
+        let payload = vec![b'x'; 1200];
+        let mut header = vec![0u8];
+        header.extend_from_slice(&[
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ]);
+        header.push(0); // no addons
+        header.push(2); // UDP
+        header.extend_from_slice(&echo_port.to_be_bytes());
+        header.push(1); // ipv4
+        header.extend_from_slice(&[127, 0, 0, 1]);
+        header.extend_from_slice(&payload);
+        let start = std::time::Instant::now();
+        client.send_to(&header, server).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let (n, _) = recv_timeout(&client, &mut buf).await;
+        assert_eq!(&buf[..n], &payload[..]);
+        // Unthrottled this is a few ms; the shared 1000 B/s bucket
+        // forces ~1.4 s of blocking waits (up + down).
+        assert!(
+            start.elapsed() >= Duration::from_millis(800),
+            "round trip took {:?}, expected the speed bucket to delay it",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]

@@ -23,9 +23,19 @@
 //!   reassembled once all fragments arrive.
 //! * Congestion control: the client advertises its Rx rate; the server
 //!   may answer with its own Rx rate or `"auto"`. Hysteria's "Brutal"
-//!   controller does not exist in quinn — this server always runs BBR
-//!   and answers `"auto"` unless the panel configured a down rate, in
-//!   which case it advertises that rate (the client paces itself to it).
+//!   controller does not exist in quinn, and quinn's
+//!   `ControllerFactory::build` receives no per-connection identity,
+//!   so a Brutal rate taken from the client's `Hysteria-CC-RX` (known
+//!   only after the auth exchange) cannot be fed to a per-connection
+//!   controller — this server always runs BBR. Interop consequence:
+//!   the client→server direction still uses Brutal (the client paces
+//!   itself to the rate we advertise), but the server→client
+//!   direction stays BBR even when the client advertises a download
+//!   rate and the panel sets `up_mbps`; Go would run Brutal there
+//!   and hold the rate under packet loss, while BBR backs off. A
+//!   custom quinn controller would need a rate slot plumbed from
+//!   auth plus validation against quic-go's Brutal (incl. its loss
+//!   compensation); not attempted — see `RUST_REWRITE_PLAN.md` §5.
 //! * "Salamander" obfuscation wraps QUIC packets below the QUIC layer
 //!   and cannot be implemented on quinn's public API — a node with
 //!   `obfs` configured is refused at startup (see `node.rs`).
@@ -125,11 +135,15 @@ where
 {
     let id = quic::read_varint(reader).await?;
     if id != TCP_REQUEST_ID {
-        return Err(Error::Proxy(format!("hysteria2: bad TCPRequest id {id:#x}")));
+        return Err(Error::Proxy(format!(
+            "hysteria2: bad TCPRequest id {id:#x}"
+        )));
     }
     let addr_len = quic::read_varint(reader).await? as usize;
     if addr_len == 0 || addr_len > 512 {
-        return Err(Error::Proxy(format!("hysteria2: bad address length {addr_len}")));
+        return Err(Error::Proxy(format!(
+            "hysteria2: bad address length {addr_len}"
+        )));
     }
     let mut addr = vec![0u8; addr_len];
     reader.read_exact(&mut addr).await?;
@@ -137,7 +151,9 @@ where
         .map_err(|_| Error::Proxy("hysteria2: address is not UTF-8".into()))?;
     let pad_len = quic::read_varint(reader).await? as usize;
     if pad_len > (1 << 20) {
-        return Err(Error::Proxy(format!("hysteria2: bad padding length {pad_len}")));
+        return Err(Error::Proxy(format!(
+            "hysteria2: bad padding length {pad_len}"
+        )));
     }
     // Discard the padding in bounded chunks.
     let mut scratch = [0u8; 8192];
@@ -293,11 +309,7 @@ impl HyConnShared {
 
     /// Start the UDP datagram loop once, after the first successful auth.
     fn start_udp_once(&self, shared: &Arc<HyConnShared>) {
-        if !self
-            .state
-            .udp_started
-            .swap(true, Ordering::SeqCst)
-        {
+        if !self.state.udp_started.swap(true, Ordering::SeqCst) {
             let conn = self.conn.clone();
             let shared = Arc::clone(shared);
             tokio::spawn(async move {
@@ -637,10 +649,7 @@ type OpenBiFut = Pin<
     >,
 >;
 type OpenUniFut = Pin<
-    Box<
-        dyn std::future::Future<Output = Result<quinn::SendStream, quinn::ConnectionError>>
-            + Send,
-    >,
+    Box<dyn std::future::Future<Output = Result<quinn::SendStream, quinn::ConnectionError>> + Send>,
 >;
 
 /// Stream opener backed by a quinn connection (h3 needs it for its
@@ -692,9 +701,11 @@ impl h3::quic::OpenStreams<Bytes> for HyOpenStreams {
             Poll::Ready(Ok(v)) => v,
             Poll::Ready(Err(e)) => {
                 self.opening_bi = None;
-                return Poll::Ready(Err(h3::quic::StreamErrorIncoming::ConnectionErrorIncoming {
-                    connection_error: convert_connection_error(e),
-                }));
+                return Poll::Ready(Err(
+                    h3::quic::StreamErrorIncoming::ConnectionErrorIncoming {
+                        connection_error: convert_connection_error(e),
+                    },
+                ));
             }
             Poll::Pending => return Poll::Pending,
         };
@@ -715,9 +726,11 @@ impl h3::quic::OpenStreams<Bytes> for HyOpenStreams {
             Poll::Ready(Ok(v)) => v,
             Poll::Ready(Err(e)) => {
                 self.opening_uni = None;
-                return Poll::Ready(Err(h3::quic::StreamErrorIncoming::ConnectionErrorIncoming {
-                    connection_error: convert_connection_error(e),
-                }));
+                return Poll::Ready(Err(
+                    h3::quic::StreamErrorIncoming::ConnectionErrorIncoming {
+                        connection_error: convert_connection_error(e),
+                    },
+                ));
             }
             Poll::Pending => return Poll::Pending,
         };
@@ -924,9 +937,8 @@ async fn handle_h3_request(
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    let is_auth = req.method() == http::Method::POST
-        && req.uri().path() == "/auth"
-        && host == "hysteria";
+    let is_auth =
+        req.method() == http::Method::POST && req.uri().path() == "/auth" && host == "hysteria";
     if !is_auth {
         // Masquerade as a plain web server: 404 for everything else.
         let resp = http::Response::builder()
@@ -1016,7 +1028,9 @@ async fn handle_tcp(
     let (address, port) = match address_from_host_port(&req.address) {
         Ok(v) => v,
         Err(e) => {
-            let _ = stream.write_all(&encode_tcp_response(false, &e.to_string())).await;
+            let _ = stream
+                .write_all(&encode_tcp_response(false, &e.to_string()))
+                .await;
             stream.reset(0x100);
             return;
         }
@@ -1024,7 +1038,9 @@ async fn handle_tcp(
     let target = match address.resolve(port).await {
         Ok(a) => a,
         Err(e) => {
-            let _ = stream.write_all(&encode_tcp_response(false, &e.to_string())).await;
+            let _ = stream
+                .write_all(&encode_tcp_response(false, &e.to_string()))
+                .await;
             stream.reset(0x100);
             return;
         }
@@ -1178,7 +1194,8 @@ async fn udp_reply_loop(
     let cap = conn.max_datagram_size().unwrap_or(1200).min(1200);
     let mut buf = vec![0u8; 65535];
     loop {
-        let recv = tokio::time::timeout(Duration::from_secs(60), session.socket.recv_from(&mut buf));
+        let recv =
+            tokio::time::timeout(Duration::from_secs(60), session.socket.recv_from(&mut buf));
         let (n, src) = match recv.await {
             Ok(Ok(v)) => v,
             _ => break, // idle timeout or socket error: end session
@@ -1194,11 +1211,12 @@ async fn udp_reply_loop(
         let pid = *packet_id;
         *packet_id = packet_id.wrapping_add(1);
         drop(packet_id);
-        let header_len = 8 + {
-            let mut v = Vec::new();
-            quic::encode_varint(src_str.len() as u64, &mut v);
-            v.len()
-        } + src_str.len();
+        let header_len =
+            8 + {
+                let mut v = Vec::new();
+                quic::encode_varint(src_str.len() as u64, &mut v);
+                v.len()
+            } + src_str.len();
         let chunk = cap.saturating_sub(header_len).max(1);
         let payload = &buf[..n];
         let frag_count = payload.len().div_ceil(chunk).max(1) as u8;
@@ -1329,9 +1347,18 @@ mod tests {
 
     #[test]
     fn host_port_parses() {
-        assert_eq!(parse_host_port("example.com:443").unwrap(), ("example.com".into(), 443));
-        assert_eq!(parse_host_port("127.0.0.1:8080").unwrap(), ("127.0.0.1".into(), 8080));
-        assert_eq!(parse_host_port("[2001:db8::1]:53").unwrap(), ("2001:db8::1".into(), 53));
+        assert_eq!(
+            parse_host_port("example.com:443").unwrap(),
+            ("example.com".into(), 443)
+        );
+        assert_eq!(
+            parse_host_port("127.0.0.1:8080").unwrap(),
+            ("127.0.0.1".into(), 8080)
+        );
+        assert_eq!(
+            parse_host_port("[2001:db8::1]:53").unwrap(),
+            ("2001:db8::1".into(), 53)
+        );
         assert!(parse_host_port("no-port").is_err());
         assert!(parse_host_port("host:notaport").is_err());
         let (addr, port) = address_from_host_port("127.0.0.1:9").unwrap();
@@ -1369,15 +1396,11 @@ mod tests {
         }
         let uuid_str = "00112233-4455-6677-8899-aabbccddeeff".to_string();
         let (cert_path, key_path, dir) = crate::quic::tests::test_cert_files();
-        let rustls_config =
-            crate::tls::load_server_config(&cert_path, &key_path).unwrap();
+        let rustls_config = crate::tls::load_server_config(&cert_path, &key_path).unwrap();
         let server_config =
             quic::server_config(rustls_config, &[b"h3"], quic::Congestion::Bbr).unwrap();
-        let endpoint = quinn::Endpoint::server(
-            server_config,
-            "127.0.0.1:0".parse().unwrap(),
-        )
-        .unwrap();
+        let endpoint =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
         let server_addr = endpoint.local_addr().unwrap();
 
         // TCP echo upstream.
@@ -1419,6 +1442,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         });
         let hy_cfg = Hysteria2Config::default();
         tokio::spawn(async move {
@@ -1466,18 +1490,28 @@ mod tests {
         let resp = stream.recv_response().await.unwrap();
         assert_eq!(resp.status().as_u16(), 233);
         assert_eq!(
-            resp.headers().get("hysteria-udp").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("hysteria-udp")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "true"
         );
         assert_eq!(
-            resp.headers().get("hysteria-cc-rx").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("hysteria-cc-rx")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "auto"
         );
 
         // 2. TCP relay over a raw bidi stream.
         let (mut send, mut recv) = client_conn.open_bi().await.unwrap();
         let target = format!("127.0.0.1:{tcp_echo_port}");
-        send.write_all(&encode_tcp_request(&target, &[])).await.unwrap();
+        send.write_all(&encode_tcp_request(&target, &[]))
+            .await
+            .unwrap();
         // TCPResponse: status 0, empty message, no padding.
         let mut head = [0u8; 3];
         recv.read_exact(&mut head).await.unwrap();
@@ -1499,13 +1533,10 @@ mod tests {
             payload: Bytes::from_static(b"ping"),
         };
         client_conn.send_datagram(encode_udp_message(&msg)).unwrap();
-        let reply = tokio::time::timeout(
-            Duration::from_secs(5),
-            client_conn.read_datagram(),
-        )
-        .await
-        .expect("timed out waiting for UDP reply")
-        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), client_conn.read_datagram())
+            .await
+            .expect("timed out waiting for UDP reply")
+            .unwrap();
         let reply = parse_udp_message(&reply).unwrap();
         assert_eq!(reply.session_id, 7);
         assert_eq!(reply.payload.as_ref(), b"ping");

@@ -188,7 +188,11 @@ impl QuicStream {
         }
     }
 
-    pub fn with_prefix(send: quinn::SendStream, recv: quinn::RecvStream, prefix: bytes::Bytes) -> Self {
+    pub fn with_prefix(
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        prefix: bytes::Bytes,
+    ) -> Self {
         Self {
             send,
             recv,
@@ -198,8 +202,12 @@ impl QuicStream {
 
     /// Reset both halves of the stream (used to signal a failed request).
     pub fn reset(&mut self, error_code: u64) {
-        let _ = self.send.reset(quinn::VarInt::from_u64(error_code).unwrap_or(quinn::VarInt::MAX));
-        let _ = self.recv.stop(quinn::VarInt::from_u64(error_code).unwrap_or(quinn::VarInt::MAX));
+        let _ = self
+            .send
+            .reset(quinn::VarInt::from_u64(error_code).unwrap_or(quinn::VarInt::MAX));
+        let _ = self
+            .recv
+            .stop(quinn::VarInt::from_u64(error_code).unwrap_or(quinn::VarInt::MAX));
     }
 }
 
@@ -313,7 +321,11 @@ pub(crate) mod tests {
             assert_eq!(decoded, v);
             assert_eq!(n, buf.len());
             // QUIC varint lengths: 1/2/4/8 bytes.
-            assert!(matches!(buf.len(), 1 | 2 | 4 | 8), "len {} for {v}", buf.len());
+            assert!(
+                matches!(buf.len(), 1 | 2 | 4 | 8),
+                "len {} for {v}",
+                buf.len()
+            );
         }
         // 0x401 (Hysteria2 TCPRequest frame type) is a 2-byte varint.
         let mut buf = Vec::new();
@@ -392,8 +404,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir()
-            .join(format!("v2node-quic-test-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("v2node-quic-test-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("rcgen self-signed cert");

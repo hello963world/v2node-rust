@@ -281,14 +281,12 @@ impl<R: AsyncRead + Unpin> VisionUnpadReader<R> {
                         break;
                     }
                     let cmd = self.buf[self.start];
-                    let content_len = u16::from_be_bytes([
-                        self.buf[self.start + 1],
-                        self.buf[self.start + 2],
-                    ]) as u32;
-                    let padding_len = u16::from_be_bytes([
-                        self.buf[self.start + 3],
-                        self.buf[self.start + 4],
-                    ]) as u32;
+                    let content_len =
+                        u16::from_be_bytes([self.buf[self.start + 1], self.buf[self.start + 2]])
+                            as u32;
+                    let padding_len =
+                        u16::from_be_bytes([self.buf[self.start + 3], self.buf[self.start + 4]])
+                            as u32;
                     self.start += 5;
                     match cmd {
                         CMD_CONTINUE | CMD_END | CMD_DIRECT => {
@@ -449,7 +447,13 @@ mod tests {
 
     /// Build one padded block the way xray's `ApplyPadding` does:
     /// [uuid?][cmd][content_len BE][padding_len BE][content][padding].
-    fn padded_block(uuid: &[u8; 16], cmd: u8, content: &[u8], padding: &[u8], first: bool) -> Vec<u8> {
+    fn padded_block(
+        uuid: &[u8; 16],
+        cmd: u8,
+        content: &[u8],
+        padding: &[u8],
+        first: bool,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         if first {
             out.extend_from_slice(uuid);
@@ -466,7 +470,13 @@ mod tests {
     async fn unpadder_strips_blocks_then_goes_raw() {
         let uuid = [0xabu8; 16];
         let mut stream = Vec::new();
-        stream.extend_from_slice(&padded_block(&uuid, CMD_CONTINUE, b"hello ", &[9u8; 100], true));
+        stream.extend_from_slice(&padded_block(
+            &uuid,
+            CMD_CONTINUE,
+            b"hello ",
+            &[9u8; 100],
+            true,
+        ));
         stream.extend_from_slice(&padded_block(&uuid, CMD_END, b"world", &[7u8; 50], false));
         stream.extend_from_slice(b"RAWTAIL");
         let cursor = std::io::Cursor::new(stream);
@@ -497,7 +507,10 @@ mod tests {
         stream.extend_from_slice(b"rest-of-stream");
         // Feed the reader one byte at a time via a chunked reader.
         let cursor = std::io::Cursor::new(stream);
-        let chunked = ChunkedReader { inner: cursor, chunk: 3 };
+        let chunked = ChunkedReader {
+            inner: cursor,
+            chunk: 3,
+        };
         let mut reader = VisionUnpadReader::new(chunked, uuid);
         let mut out = Vec::new();
         reader.read_to_end(&mut out).await.unwrap();

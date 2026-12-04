@@ -105,9 +105,11 @@ same as shadowsocks-rust (and the test accepts EOF *or* RST).
 - Session table keyed by (client, target) for VLESS/classic and by
   (client, client-session-id) for 2022; per-session connected
   upstream socket + task; 60 s idle timeout; per-user traffic
-  counting on plaintext bytes. **UDP is not throttled** (no token
-  bucket on this path — deliberate; the bucket's blocking wait loop
-  fits TCP relay, not datagrams).
+  counting on plaintext bytes. **UDP is throttled** on the shared
+  per-user token bucket (both directions, blocking wait — Go's
+  dispatcher wraps both writers of every session, UDP included;
+  only the *device* limit is exempt for plain UDP). The bucket is
+  snapshotted at session creation (`udp.rs`, `limiter::wait_for_tokens`).
 - Classic UDP: user identified once per client address
   (trial-decrypt, then cached in `classic_users`; falls back to
   trial-decrypt if the cached key stops working).
@@ -145,7 +147,6 @@ Implemented:
 NOT implemented (honest):
 - Standard VLESS UDP-over-TCP and Mux (TCP handler still rejects
   command 2/3).
-- UDP throttling (token bucket); only traffic counting.
 - Shadowsocks HTTP obfuscation (`NetworkSettings` Path/Host → TCP
   stream with HTTP header) — Go-only transport tweak, no client
   impact on the AEAD framing; the node still serves plain SS.

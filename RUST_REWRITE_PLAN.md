@@ -381,30 +381,68 @@ body key (`server.go EncodeResponseBody`).
 
 ## 5. Honest status / what is NOT done
 
-- Phase 1 done; Phase 2 done (typed panel client, sync loop, traffic
-  accounting, limiter, cert modes none/file/remote, ACME dns/http +
-  self-signed, config watch, pprof); Phase 3 mostly done:
-  **VLESS, Trojan, VMess, Shadowsocks, Hysteria2, TUIC and AnyTLS
-  inbounds are implemented** (TCP only for VLESS/Trojan/VMess/SS,
-  plain TCP when the node has no TLS, rustls-terminated TLS 1.2/1.3
-  when `security == 1`; a bad cert means the node does not serve —
-  no plain-TCP fallback; REALITY nodes still sync/report but do not
-  serve), dispatcher with the full panel route-action set, UDP relay
+- All phases done (Phases 1–3 + the `rust-rewrite` follow-ups):
+  typed panel client, sync loop, traffic accounting, limiter,
+  cert modes none/file/remote, ACME dns/http + self-signed,
+  config watch, pprof; **VLESS, Trojan, VMess, Shadowsocks,
+  Hysteria2, TUIC and AnyTLS inbounds are implemented** (TCP for
+  VLESS/Trojan/VMess/SS, plain TCP when the node has no TLS,
+  rustls-terminated TLS 1.2/1.3 when `security == 1`; a bad cert
+  means the node does not serve — no plain-TCP fallback;
+  **REALITY serves** (`security == 2`, ClientHello inspection,
+  short_id + X25519 auth, dest fallback, **ML-DSA-65 signing**
+  via the `ml-dsa` crate with predicted-ServerHello signing),
+  dispatcher with the full panel route-action set, UDP relay
   (VLESS project framing + Shadowsocks classic/2022).
-  `cargo test`: **85 lib tests + 4 mock-panel interop tests pass,
-  3 ignored** (UDP socket tests — the sandbox blocks UDP `send_to`;
-  run `cargo test -- --ignored` where UDP is permitted); `cargo
-  clippy`: clean; benchmarks in `BENCHMARKS.md` (criterion:
-  relay 4.71 GiB/s unthrottled, ~90 Mbps throttled at 100 Mbps).
-- **Stubs (marked in code, not hidden):** none of the major
-  protocol areas remain stubbed except SNI-based fallback routing
-  (xray `fallbacks`) — a non-proxy TLS connection is dropped, not
-  forwarded — and ML-DSA-65 for REALITY. Transports (WS/gRPC/XHTTP/
-  HTTPUpgrade), REALITY and XTLS Vision are implemented (Phase 3c).
-  See §6. QUIC handshake E2E tests skip in this sandbox (UDP
-  blocked) and are review-verified only until run where UDP works;
-  no interop test against real hysteria/tuic/anytls clients or a
-  real REALITY client yet.
+  `cargo test`: **150 lib tests + 7 mock-panel interop tests
+  pass, 5 ignored** (UDP socket tests — the sandbox blocks UDP
+  `send_to`; run `cargo test -- --ignored` where UDP is
+  permitted); `cargo clippy --all-targets`: clean; `cargo fmt`:
+  clean; benchmarks in `BENCHMARKS.md` (criterion: relay
+  5.22 GiB/s unthrottled, ~98 Mbps throttled at 100 Mbps).
+- **SNI fallback routing (xray `fallbacks`) — done** (Phase 1 of
+  the `rust-rewrite` follow-ups): 3-level SNI/ALPN/path match,
+  panel `fallbacks` array or `tls_settings.dest` catch-all,
+  PROXY protocol v1/v2, 5× dial retry; VLESS/Trojan/AnyTLS
+  fall back on auth failure, REALITY falls back to `dest`.
+- **ML-DSA-65 for REALITY — done** (Phase 2): per-connection
+  cert resolver, predicted 122-byte ServerHello, deterministic
+  ML-DSA-65 signature over
+  `HMAC(auth_key, ed_pub || ClientHello.Raw || ServerHello.Raw)`
+  (xray's verification equation), verified by a test that
+  checks the signature over a real rustls-emitted ServerHello.
+  Known limitation: HelloRetryRequest is not supported with
+  ML-DSA (the signature is bound to the first ClientHello;
+  the resolver refuses instead of emitting a signature the
+  client would reject). No real xray client offers only
+  X25519MLKEM768, so this does not occur in practice.
+- **Phase 3 gaps — closed or recorded:** UDP throttling (Go
+  parity: both directions share the user's token bucket);
+  AnyTLS UDP-over-TCP v2 + legacy v1; AnyTLS auth-failure
+  fallback; XHTTP session/seq placements (path, query, header,
+  cookie). Recorded as not done, with reasons in code/docs:
+  Hysteria2 Brutal CC server→client (quinn's
+  `ControllerFactory` receives no per-connection identity, so
+  the client-sent rate cannot reach a per-connection
+  controller — server stays BBR); Salamander obfuscation
+  (no packet hook under quinn; node refuses to serve);
+  AnyTLS padding-scheme push (server keeps the default scheme);
+  VMess legacy MD5/`alterId`, non-chunked bodies, other
+  security types, UDP command, Mux (deliberate AEAD-only
+  scope); cert hot-reload (renewed cert picked up on next
+  full reload, like Go).
+- **Phase 4 interop — done locally, real clients still open:**
+  mock-panel interop now covers VLESS/Trojan/VMess (both
+  ciphers)/Shadowsocks-classic/TLS-node/VLESS-over-WS, plus a
+  plain-REALITY rustls handshake test. A real WS bug was found
+  and fixed here: tungstenite buffers frames until `flush()`,
+  so `WsByteStream::poll_write` now flushes per write (with a
+  `write_flushing` guard so a pending flush never duplicates
+  a frame). **Not tested against a real panel or real xray
+  clients yet** — see `REAL_TEST_CHECKLIST.md` for the manual
+  gate (real V2Board panel, real xray/sing-box/hysteria
+  clients, ML-DSA-65 + FIPS 204 cross-check). That checklist
+  is the remaining gate before this branch merges.
 - **VMess limits (honest):** AEAD auth only — legacy MD5/`alterId`
   auth, basic (non-chunked) bodies, security types other than
   AES-128-GCM / ChaCha20-Poly1305, UDP command and Mux are
@@ -414,11 +452,8 @@ body key (`server.go EncodeResponseBody`).
   (`/tmp/vmess_ref.py`, not committed) and cross-checked against
   this implementation — they prove the two implementations agree,
   not that either matches xray byte-for-byte. Interop against a
-  real xray client is still an open Phase 4 gate.
-- **Not tested against a real panel or real xray clients yet.**
-  `cargo check`/`cargo test` verify compilation and unit behaviour
-  only; interop testing against a real V2Board panel and real
-  clients is a Phase 4/5 gate before `main` is ever replaced.
+  real xray client is still an open gate (see
+  `REAL_TEST_CHECKLIST.md` §2).
 - Dead Go code deliberately **not** ported: `common/crypt`
   (AES single-block, x25519 — no callers), `common/exec`,
   `common/systime`, `sing-box_mod` submodule (dead), the Go
@@ -511,13 +546,22 @@ optimization. What was chosen, and why:
 
 ## 6. Next steps
 
-1. Finish `V2BOARD_AUDIT.md` (panel-side field shapes) and fold its
-   findings into the panel models in Phase 2.
-2. Phase 2: typed panel models, sync loop, traffic/alive reporting,
-   limiter wiring, cert modes.
-3. Phase 3: Shadowsocks (crate) → Trojan → VLESS → VMess, in that
-   order (easiest wire format first); dispatcher + routing rules.
-4. Phase 4: benchmarks (throughput/latency vs Go build on the same
-   host), `cargo clippy`, release profile verification.
-5. Phase 5: README, GitHub Actions release workflow, install script
-   notes; only then discuss merging to `main`.
+1. ~~Finish `V2BOARD_AUDIT.md` (panel-side field shapes) and fold its
+   findings into the panel models in Phase 2.~~ Done.
+2. ~~Phase 2: typed panel models, sync loop, traffic/alive reporting,
+   limiter wiring, cert modes.~~ Done.
+3. ~~Phase 3: Shadowsocks (crate) → Trojan → VLESS → VMess, in that
+   order (easiest wire format first); dispatcher + routing rules.~~
+   Done.
+4. ~~Phase 4: benchmarks (throughput/latency vs Go build on the same
+   host), `cargo clippy`, release profile verification.~~ Done
+   (benchmarks in `BENCHMARKS.md`; clippy clean; release build
+   verified on the `rust-rewrite` branch).
+5. ~~Phase 5: README, GitHub Actions release workflow, install script
+   notes; only then discuss merging to `main`.~~ README + workflows
+   done. **Remaining before merge: work through
+   `REAL_TEST_CHECKLIST.md` against a real V2Board panel and real
+   xray-core / sing-box / hysteria clients** (real-panel sync,
+   all protocols over real clients, REALITY + ML-DSA-65 against a
+   real xray client, FIPS 204 cross-check for ML-DSA-65), then
+   discuss merging to `main`.
