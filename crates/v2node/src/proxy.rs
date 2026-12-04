@@ -67,6 +67,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
+use tracing::Instrument as _;
 
 // ---------------------------------------------------------------------------
 // Addresses
@@ -332,6 +333,55 @@ pub fn trojan_password_matches(password_hex: &str, password: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Access log emission
+// ---------------------------------------------------------------------------
+
+/// `address:port` rendering for access records / logs.
+pub(crate) fn target_string(address: &Address, port: u16) -> String {
+    match address {
+        Address::Ipv4(ip) => format!("{ip}:{port}"),
+        Address::Ipv6(ip) => format!("[{ip}]:{port}"),
+        Address::Domain(d) => format!("{d}:{port}"),
+    }
+}
+
+/// Emit the access-log record for a finished session (see
+/// `logging::AccessRecord` for coverage). A no-op unless the
+/// access log is enabled — the enabled check comes first, so a
+/// disabled access log costs one atomic load per connection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_access(
+    ctx: &InboundCtx,
+    meta: &ConnMeta,
+    protocol: &str,
+    uuid_str: &str,
+    target: String,
+    started: std::time::Instant,
+    bytes_up: u64,
+    bytes_down: u64,
+    reason: &str,
+) {
+    if !crate::logging::access_enabled() {
+        return;
+    }
+    let user_id = ctx.users.read().await.get(uuid_str).copied().unwrap_or(0);
+    crate::logging::emit_access(crate::logging::AccessRecord {
+        ts: crate::logging::rfc3339_now(),
+        conn_id: meta.conn_id.clone(),
+        user_id,
+        user: uuid_str.to_string(),
+        protocol: protocol.to_string(),
+        transport: ctx.network.clone(),
+        peer: meta.peer.map(|p| p.to_string()).unwrap_or_default(),
+        target,
+        bytes_up,
+        bytes_down,
+        duration_ms: started.elapsed().as_millis() as u64,
+        reason: reason.to_string(),
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Relay
 // ---------------------------------------------------------------------------
 
@@ -566,6 +616,7 @@ impl VlessHandler {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        let started = std::time::Instant::now();
         // Read the decrypted first packet into a prefix and parse the
         // header from it, instead of reading field-by-field: on an
         // auth failure the whole first packet is still available to
@@ -604,18 +655,50 @@ impl VlessHandler {
         match req.command {
             VlessCommand::Udp => {
                 let stream = crate::transport::PrefixedStream::new(extra, stream);
-                return crate::udp::relay_vless_udp_stream(
-                    stream,
-                    &req,
-                    &key,
-                    &ctx.traffic,
-                    bucket,
+                let target = target_string(&req.address, req.port);
+                let result =
+                    crate::udp::relay_vless_udp_stream(stream, &req, &key, &ctx.traffic, bucket)
+                        .await;
+                let (up, down) = result.as_ref().copied().unwrap_or((0, 0));
+                let reason = match &result {
+                    Ok(_) => "ok".to_string(),
+                    Err(e) => format!("{e}"),
+                };
+                emit_access(
+                    &ctx,
+                    meta,
+                    "vless-udp",
+                    &uuid_str,
+                    target,
+                    started,
+                    up,
+                    down,
+                    &reason,
                 )
                 .await;
+                return result.map(|_| ());
             }
             VlessCommand::Mux => {
                 let stream = crate::transport::PrefixedStream::new(extra, stream);
-                return crate::mux::serve_mux(stream, &key, &ctx.traffic, bucket).await;
+                let result = crate::mux::serve_mux(stream, &key, &ctx.traffic, bucket).await;
+                let (up, down) = result.as_ref().copied().unwrap_or((0, 0));
+                let reason = match &result {
+                    Ok(_) => "ok".to_string(),
+                    Err(e) => format!("{e}"),
+                };
+                emit_access(
+                    &ctx,
+                    meta,
+                    "vless-mux",
+                    &uuid_str,
+                    "mux".to_string(),
+                    started,
+                    up,
+                    down,
+                    &reason,
+                )
+                .await;
+                return result.map(|_| ());
             }
             VlessCommand::Tcp => {}
         }
@@ -653,7 +736,25 @@ impl VlessHandler {
                 )));
             }
         }
-        let mut upstream = req.address.connect_tcp(req.port).await?;
+        let target = target_string(&req.address, req.port);
+        let mut upstream = match req.address.connect_tcp(req.port).await {
+            Ok(u) => u,
+            Err(e) => {
+                emit_access(
+                    &ctx,
+                    meta,
+                    "vless",
+                    &uuid_str,
+                    target,
+                    started,
+                    0,
+                    0,
+                    &format!("{e}"),
+                )
+                .await;
+                return Err(e);
+            }
+        };
         // Bytes already read past the header belong to the first
         // data packet. Vision clients pad that packet (UUID prefix +
         // length-prefixed blocks); the unpadder strips the padding
@@ -662,18 +763,22 @@ impl VlessHandler {
         // send raw bytes, replayed as-is.
         let (read_half, mut write_half) = tokio::io::split(stream);
         write_half.write_all(&vless_response_header()).await?;
-        if vision {
+        let (up, down) = if vision {
             let prefixed = crate::transport::PrefixedStream::new(extra, read_half);
             let unpadded = crate::vision::VisionUnpadReader::new(prefixed, req.uuid);
             let client = crate::transport::SplitStream::new(unpadded, write_half);
-            relay(client, upstream, &key, &ctx.traffic, bucket).await;
+            relay(client, upstream, &key, &ctx.traffic, bucket).await
         } else {
             if !extra.is_empty() {
                 upstream.write_all(&extra).await?;
             }
             let client = crate::transport::SplitStream::new(read_half, write_half);
-            relay(client, upstream, &key, &ctx.traffic, bucket).await;
-        }
+            relay(client, upstream, &key, &ctx.traffic, bucket).await
+        };
+        emit_access(
+            &ctx, meta, "vless", &uuid_str, target, started, up, down, "ok",
+        )
+        .await;
         Ok(())
     }
 }
@@ -706,6 +811,7 @@ impl TrojanHandler {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        let started = std::time::Instant::now();
         // Like VLESS: read the first packet into a prefix and parse
         // from it, so a bad password / malformed header can fall back
         // with the whole first packet intact.
@@ -742,14 +848,36 @@ impl TrojanHandler {
                 "trojan: only CONNECT is implemented (no UDP)".into(),
             ));
         }
-        let mut upstream = req.address.connect_tcp(req.port).await?;
+        let target = target_string(&req.address, req.port);
+        let mut upstream = match req.address.connect_tcp(req.port).await {
+            Ok(u) => u,
+            Err(e) => {
+                emit_access(
+                    &ctx,
+                    meta,
+                    "trojan",
+                    &uuid_str,
+                    target,
+                    started,
+                    0,
+                    0,
+                    &format!("{e}"),
+                )
+                .await;
+                return Err(e);
+            }
+        };
         let extra = prefix[header_len..].to_vec();
         if !extra.is_empty() {
             upstream.write_all(&extra).await?;
         }
         let key = crate::node::user_tag(&ctx.tag, &uuid_str);
         let bucket = ctx.bucket_for(&uuid_str).await;
-        relay(stream, upstream, &key, &ctx.traffic, bucket).await;
+        let (up, down) = relay(stream, upstream, &key, &ctx.traffic, bucket).await;
+        emit_access(
+            &ctx, meta, "trojan", &uuid_str, target, started, up, down, "ok",
+        )
+        .await;
         Ok(())
     }
 }
@@ -843,12 +971,18 @@ pub async fn serve(
         // `Handler` is `Clone` (not `Copy` — the Shadowsocks
         // variant holds an `Arc`); one clone per connection.
         let handler = handler.clone();
-        tokio::spawn(async move {
+        // Correlation id + span: every log line this connection
+        // produces (proxy / mux / udp modules) carries the same
+        // `conn_id`, and the access record reuses it.
+        let conn_id = crate::logging::next_conn_id();
+        let span = tracing::info_span!("conn", conn_id = %conn_id, protocol = %proto, peer = %peer);
+        let conn_fut = async move {
             let meta_plain = ConnMeta {
                 sni: None,
                 alpn: alpn.clone(),
                 peer: Some(peer),
                 local,
+                conn_id: conn_id.clone(),
             };
             let result = match security {
                 Security::Plain => {
@@ -869,6 +1003,7 @@ pub async fn serve(
                         alpn,
                         peer: Some(peer),
                         local,
+                        conn_id: conn_id.clone(),
                     };
                     transport
                         .serve_stream(tls_stream, ctx, handler, &meta)
@@ -881,6 +1016,7 @@ pub async fn serve(
                             alpn,
                             peer: Some(peer),
                             local,
+                            conn_id: conn_id.clone(),
                         };
                         transport
                             .serve_stream(*tls_stream, ctx, handler, &meta)
@@ -896,7 +1032,8 @@ pub async fn serve(
             if let Err(e) = result {
                 tracing::debug!(error = %e, protocol = %proto, "connection failed");
             }
-        });
+        };
+        tokio::spawn(conn_fut.instrument(span));
     }
 }
 

@@ -422,6 +422,49 @@ body key (`server.go EncodeResponseBody`).
   permitted); `cargo clippy --all-targets`: clean; `cargo fmt`:
   clean; benchmarks in `BENCHMARKS.md` (criterion: relay
   5.22 GiB/s unthrottled, ~98 Mbps throttled at 100 Mbps).
+- **Advanced logging — done** (Dec 4 2026; full config surface
+  in `DOCS.md` § Logging): `Log.Level` now also accepts
+  `EnvFilter` directive strings for per-module levels (plain
+  levels unchanged; `warning` is normalised inside directives;
+  garbage falls back to `info`); new optional `Log.Format`
+  (`text` default / `json` — a custom `FormatEvent` writes one
+  JSON object per line, same shape as tracing's own JSON);
+  `Log.Output` honoured for the first time (stdout / stderr /
+  file — it and `Log.Access` were parsed but ignored by every
+  previous build); a real **access log** (`Log.Access` =
+  path / `stdout` / `stderr`): one JSON record per closed
+  connection (ts, conn_id, panel user id, credential, protocol,
+  transport, peer, target, bytes up/down, duration, close
+  reason) for VLESS/Trojan/VMess TCP, VLESS-UDP, and mux as a
+  per-connection aggregate; file outputs **rotate at 10 MiB,
+  keep 5** (`file.1`…`file.5`); all log writes go through
+  background writer threads (bounded queue, drop-counted,
+  never blocking the proxy path; access off = one atomic load
+  per connection close); every inbound connection carries a
+  short **conn id** in a tracing span (and in its access
+  record); config-watch reloads re-apply filter (unless
+  pinned by `RUST_LOG`/`-v`), format, output and access
+  destinations **live, no restart**. Design note: the reload
+  uses `reload::Layer` around the `EnvFilter` only — an
+  earlier version boxed a `Filtered` fmt layer inside the
+  reload layer, and after the first `modify()` the swapped-in
+  layer had no `FilterId`, so per-module filtering silently
+  stopped working (caught by a live-binary smoke test, pinned
+  by the `production_stack_filters_reloads_and_formats`
+  regression test). Honest gaps: access records are **not**
+  emitted for Shadowsocks or the QUIC protocols (Hysteria2 /
+  TUIC) in this round; mux byte totals can miss a chunk in
+  flight when a session is aborted at connection teardown;
+  connections rejected before authentication produce no access
+  record. `cargo test`: **184 lib tests (15 new: filter
+  parsing, format selection, rotation writer, access-record
+  serialisation, production-stack reload regression,
+  access end-to-end) + 9 mock-panel interop tests pass,
+  7 ignored** (UDP-blocked sandbox cases); clippy `-D
+  warnings` clean; fmt clean; release build passes; live
+  smoke on the release binary verified JSON output, directive
+  filtering and text→JSON live reload against an unreachable
+  panel.
 - **Controller-failure reload backoff — done** (found by the
   first live-panel test, Dec 4 2026): when a node controller
   exited with an error (panel unreachable from the sandbox),

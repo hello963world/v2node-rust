@@ -1045,20 +1045,26 @@ impl InboundHandler for VmessHandler {
         &self,
         stream: S,
         ctx: Arc<InboundCtx>,
-        _meta: &crate::fallback::ConnMeta,
+        meta: &crate::fallback::ConnMeta,
     ) -> impl std::future::Future<Output = Result<(), Error>> + Send
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        self.handle_vmess(stream, ctx)
+        self.handle_vmess(stream, ctx, meta)
     }
 }
 
 impl VmessHandler {
-    async fn handle_vmess<S>(&self, mut stream: S, ctx: Arc<InboundCtx>) -> Result<(), Error>
+    async fn handle_vmess<S>(
+        &self,
+        mut stream: S,
+        ctx: Arc<InboundCtx>,
+        meta: &crate::fallback::ConnMeta,
+    ) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        let started = std::time::Instant::now();
         // 1. AuthID — try every known user; a CRC match identifies
         //    the user (xray tries each registered decoder the same way).
         let mut auth_id = [0u8; 16];
@@ -1148,7 +1154,25 @@ impl VmessHandler {
 
         // 4. Connect upstream, then send the response header (xray
         //    sends it before dispatching the body).
-        let upstream = req.address.connect_tcp(req.port).await?;
+        let target = crate::proxy::target_string(&req.address, req.port);
+        let upstream = match req.address.connect_tcp(req.port).await {
+            Ok(u) => u,
+            Err(e) => {
+                crate::proxy::emit_access(
+                    &ctx,
+                    meta,
+                    "vmess",
+                    &uuid_str,
+                    target,
+                    started,
+                    0,
+                    0,
+                    &format!("{e}"),
+                )
+                .await;
+                return Err(e);
+            }
+        };
         let response = seal_response_header(&req.body_key, &req.body_iv, req.response_header);
         stream.write_all(&response).await?;
         stream.flush().await?;
@@ -1156,7 +1180,11 @@ impl VmessHandler {
         // 5. Chunked relay with traffic counting + throttling.
         let key = crate::node::user_tag(&ctx.tag, &uuid_str);
         let bucket = ctx.bucket_for(&uuid_str).await;
-        vmess_relay(stream, upstream, &req, &key, &ctx.traffic, bucket).await;
+        let (up, down) = vmess_relay(stream, upstream, &req, &key, &ctx.traffic, bucket).await;
+        crate::proxy::emit_access(
+            &ctx, meta, "vmess", &uuid_str, target, started, up, down, "ok",
+        )
+        .await;
         Ok(())
     }
 }

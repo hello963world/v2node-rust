@@ -302,23 +302,51 @@ struct SessionHandle {
     is_udp: bool,
 }
 
+/// Aggregate byte totals for one mux connection, shared between
+/// the reader loop's session tasks and `serve_mux` (which reports
+/// them to the access log). Sessions count each chunk as it is
+/// relayed, so the totals are exact except for a chunk in flight
+/// in a session task at the moment the connection is torn down.
+#[derive(Default)]
+pub struct MuxTotals {
+    pub up: std::sync::atomic::AtomicU64,
+    pub down: std::sync::atomic::AtomicU64,
+}
+
+impl MuxTotals {
+    fn add_up(&self, n: u64) {
+        self.up.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn add_down(&self, n: u64) {
+        self.down.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn snapshot(&self) -> (u64, u64) {
+        (
+            self.up.load(std::sync::atomic::Ordering::Relaxed),
+            self.down.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+}
+
 /// Serve one VLESS mux connection (command 3) until the client
 /// stream ends. `stream` must be positioned right after the VLESS
 /// header (any already-read frame bytes belong in its prefix).
+/// Returns the connection's aggregate `(up, down)` byte totals.
 pub async fn serve_mux<S>(
     stream: S,
     user_key: &str,
     traffic: &Arc<TrafficCounter>,
     bucket: Option<Arc<TokenBucket>>,
-) -> Result<(), Error>
+) -> Result<(u64, u64), Error>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let (mut read_half, write_half) = tokio::io::split(stream);
     let writer = Arc::new(MuxWriter::new(write_half));
     if writer.write_raw(&vless_response_header()).await.is_err() {
-        return Ok(());
+        return Ok((0, 0));
     }
+    let totals = Arc::new(MuxTotals::default());
     let mut sessions: HashMap<u16, SessionHandle> = HashMap::new();
     let result = mux_read_loop(
         &mut read_half,
@@ -327,6 +355,7 @@ where
         user_key,
         traffic,
         bucket,
+        Arc::clone(&totals),
     )
     .await;
     // The connection is over: stop every session task from
@@ -335,7 +364,7 @@ where
     for (_, handle) in sessions.drain() {
         handle.abort.abort();
     }
-    result
+    result.map(|()| totals.snapshot())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -346,6 +375,7 @@ async fn mux_read_loop<R, W>(
     user_key: &str,
     traffic: &Arc<TrafficCounter>,
     bucket: Option<Arc<TokenBucket>>,
+    totals: Arc<MuxTotals>,
 ) -> Result<(), Error>
 where
     R: AsyncRead + Unpin,
@@ -427,6 +457,7 @@ where
                     user_key.to_string(),
                     Arc::clone(traffic),
                     bucket.clone(),
+                    Arc::clone(&totals),
                 ));
                 sessions.insert(
                     meta.session,
@@ -542,14 +573,15 @@ async fn run_session<W>(
     user_key: String,
     traffic: Arc<TrafficCounter>,
     bucket: Option<Arc<TokenBucket>>,
+    totals: Arc<MuxTotals>,
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     if is_udp {
-        run_udp_session(session, rx, writer, user_key, traffic, bucket).await;
+        run_udp_session(session, rx, writer, user_key, traffic, bucket, totals).await;
     } else {
         run_tcp_session(
-            session, address, port, rx, writer, user_key, traffic, bucket,
+            session, address, port, rx, writer, user_key, traffic, bucket, totals,
         )
         .await;
     }
@@ -569,6 +601,7 @@ async fn run_tcp_session<W>(
     user_key: String,
     traffic: Arc<TrafficCounter>,
     bucket: Option<Arc<TokenBucket>>,
+    totals: Arc<MuxTotals>,
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -604,6 +637,7 @@ async fn run_tcp_session<W>(
                             break;
                         }
                         traffic.tx(&user_key, chunk.len() as u64);
+                        totals.add_up(chunk.len() as u64);
                     }
                 }
             }
@@ -613,6 +647,7 @@ async fn run_tcp_session<W>(
                     Ok(n) => {
                         crate::limiter::wait_for_tokens(&bucket, n as u64).await;
                         traffic.rx(&user_key, n as u64);
+                        totals.add_down(n as u64);
                         if writer
                             .write_frame(session, STATUS_KEEP, 0, None, Some(&buf[..n]))
                             .await
@@ -637,6 +672,7 @@ async fn run_udp_session<W>(
     user_key: String,
     traffic: Arc<TrafficCounter>,
     bucket: Option<Arc<TokenBucket>>,
+    totals: Arc<MuxTotals>,
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -682,6 +718,7 @@ async fn run_udp_session<W>(
                 crate::limiter::wait_for_tokens(&bucket, datagram.len() as u64).await;
                 if sock.send_to(&datagram, target).await.is_ok() {
                     traffic.tx(&user_key, datagram.len() as u64);
+                    totals.add_up(datagram.len() as u64);
                 }
             }
             recv = recv_any(&sock4, &mut buf4, &sock6, &mut buf6) => {
@@ -693,6 +730,7 @@ async fn run_udp_session<W>(
                 idle.as_mut().reset(tokio::time::Instant::now() + crate::udp::UDP_IDLE_TIMEOUT);
                 crate::limiter::wait_for_tokens(&bucket, n as u64).await;
                 traffic.rx(&user_key, n as u64);
+                totals.add_down(n as u64);
                 let (addr, port) = socket_addr_parts(source);
                 let packet = if is6 { &buf6[..n] } else { &buf4[..n] };
                 if writer

@@ -29,16 +29,26 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogConfig {
-    /// "debug" | "info" | "warn" / "warning" | "error" (default "info").
+    /// Plain level (`"debug" | "info" | "warn" / "warning" |
+    /// "error" | "trace" | "off"`, default `"info"`) or a
+    /// `tracing` EnvFilter directive string with per-module levels,
+    /// e.g. `"warning,v2node::mux=debug"`. See `logging::build_filter`.
     #[serde(rename = "Level")]
     pub level: String,
-    /// Log file path (append); "" = stdout (default "").
+    /// Log file path (append, rotated at 10 MiB, 5 files kept);
+    /// `""` or `"stdout"` = stdout (default `""`).
     #[serde(rename = "Output")]
     pub output: String,
-    /// Passed verbatim to the core as the access-log setting
-    /// (default "none").
+    /// Access log: `"none"` (default) disables it; `"stdout"` or a
+    /// file path (rotated like `Output`) enables one JSON record
+    /// per closed connection. See `logging::AccessRecord`.
     #[serde(rename = "Access")]
     pub access: String,
+    /// Log record format: `""` / `"text"` (default, human) or
+    /// `"json"` (one JSON object per line). Unknown values fall
+    /// back to text.
+    #[serde(rename = "Format")]
+    pub format: String,
 }
 
 impl Default for LogConfig {
@@ -47,6 +57,7 @@ impl Default for LogConfig {
             level: "info".to_string(),
             output: String::new(),
             access: "none".to_string(),
+            format: String::new(),
         }
     }
 }
@@ -94,7 +105,11 @@ impl Config {
         serde_json::from_str(&text).map_err(|e| Error::Config(format!("invalid config: {e}")))
     }
 
-    /// Log level as a `tracing` level filter name.
+    /// Log level as a `tracing` level filter name (plain levels
+    /// only; directive strings collapse to `"info"`). Kept for
+    /// compatibility — the logging initialiser consumes the raw
+    /// `Log.Level` string via `logging::build_filter` so directive
+    /// strings survive.
     pub fn log_level(&self) -> &'static str {
         match self.log.level.as_str() {
             "debug" => "debug",
@@ -102,6 +117,13 @@ impl Config {
             "error" => "error",
             _ => "info",
         }
+    }
+}
+
+impl LogConfig {
+    /// The configured log format (`Format` field; default text).
+    pub fn log_format(&self) -> crate::logging::LogFormat {
+        crate::logging::LogFormat::parse(&self.format)
     }
 }
 
@@ -130,5 +152,32 @@ mod tests {
         assert_eq!(cfg.log.level, "info");
         assert_eq!(cfg.log.access, "none");
         assert!(cfg.nodes.is_empty());
+    }
+
+    #[test]
+    fn log_format_parsing() {
+        use crate::logging::LogFormat;
+        let mut cfg = Config::default();
+        assert_eq!(cfg.log.log_format(), LogFormat::Text);
+        cfg.log.format = "json".into();
+        assert_eq!(cfg.log.log_format(), LogFormat::Json);
+        cfg.log.format = "JSON".into();
+        assert_eq!(cfg.log.log_format(), LogFormat::Json);
+        cfg.log.format = "text".into();
+        assert_eq!(cfg.log.log_format(), LogFormat::Text);
+        cfg.log.format = "nonsense".into();
+        assert_eq!(cfg.log.log_format(), LogFormat::Text);
+    }
+
+    #[test]
+    fn format_field_is_optional_and_old_configs_still_parse() {
+        // A pre-Format Go-style config must parse with text default.
+        let json = r#"{"Log": {"Level": "debug", "Output": "/tmp/x.log",
+                              "Access": "/tmp/a.log"}}"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.log.format, "");
+        assert_eq!(cfg.log.log_format(), crate::logging::LogFormat::Text);
+        assert_eq!(cfg.log.output, "/tmp/x.log");
+        assert_eq!(cfg.log.access, "/tmp/a.log");
     }
 }

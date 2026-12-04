@@ -227,7 +227,7 @@ pub async fn relay_vless_udp_stream<S>(
     user_key: &str,
     traffic: &Arc<TrafficCounter>,
     bucket: Option<Arc<TokenBucket>>,
-) -> Result<(), Error>
+) -> Result<(u64, u64), Error>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
@@ -251,6 +251,13 @@ where
     let up_key = user_key.to_string();
     let up_traffic = Arc::clone(traffic);
     let up_bucket = bucket.clone();
+    // Session byte totals for the access log (the per-user
+    // TrafficCounter is cumulative across connections, so the
+    // relay keeps its own pair).
+    let total_up = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let total_down = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let block_up = Arc::clone(&total_up);
+    let block_down = Arc::clone(&total_down);
     // client -> target: length-prefixed records off the stream.
     // `read_exact` reassembles records split across any number of
     // stream reads / WS messages.
@@ -273,6 +280,7 @@ where
                 break;
             }
             up_traffic.tx(&up_key, len as u64);
+            block_up.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
         }
     };
     // target -> client: one framed record per datagram.
@@ -283,6 +291,7 @@ where
                 Ok(Ok(n)) if n > 0 => {
                     crate::limiter::wait_for_tokens(&bucket, n as u64).await;
                     traffic.rx(user_key, n as u64);
+                    block_down.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     let mut record = Vec::with_capacity(2 + n);
                     record.extend_from_slice(&(n as u16).to_be_bytes());
                     record.extend_from_slice(&buf[..n]);
@@ -301,7 +310,10 @@ where
         _ = client_to_target => {}
         _ = target_to_client => {}
     }
-    Ok(())
+    Ok((
+        total_up.load(std::sync::atomic::Ordering::Relaxed),
+        total_down.load(std::sync::atomic::Ordering::Relaxed),
+    ))
 }
 
 // ---------------------------------------------------------------------------
