@@ -117,7 +117,26 @@ UUID (16B) + addons (1B len + bytes) + command (1B: 1=TCP, 2=UDP,
 first-packet length). EXCEPTION (proven on the wire, Dec 2026):
 for command 3 (Mux) there is NO port/address — the mux.cool
 frames follow the command byte directly. Response = version
-(1B) + addons. No
+(1B) + addons.
+
+**mux.cool frame grammar (xray-core `common/mux`, verified
+against the 25.10.15 source and live captures, Dec 2026):**
+frame = `[metaLen:u16be][metadata]` plus — ONLY when the
+metadata's option byte has bit 0x01 (OptionData) — exactly one
+data chunk `[dataLen:u16be][data]`. **metaLen covers the
+metadata ONLY, never the data** (xray rejects metaLen > 512).
+metadata = `[sessionID:u16be][status:u8][option:u8][target?]`:
+status 1=New, 2=Keep, 3=End, 4=KeepAlive; option bit 0 =
+OptionData, bit 1 = OptionError. A New frame always carries a
+target `[network:u8 — 1=TCP, 2=UDP][port:u16be][address]`
+(port before address); a UDP New carrying data also appends
+an 8-byte XUDP GlobalID after the target. A Keep frame
+carrying a UDP packet embeds that packet's target in its
+metadata too; a TCP Keep metadata is exactly 4 bytes. Data
+chunks are ≤ 8 KiB, one chunk per frame; a packet (UDP)
+session carries exactly one datagram per frame. A New with no
+payload within ~100 ms goes out metadata-only, otherwise as
+New+OptionData+first chunk. End is metadata-only. No
 encryption of its own — security comes from the outer TLS/REALITY
 layer; VLESS must never run bare on a public port. XTLS Vision:
 after recognising inner TLS traffic, switch to a direct-copy path
@@ -473,7 +492,81 @@ body key (`server.go EncodeResponseBody`).
   partial headers as truncation; VMess/Shadowsocks/AnyTLS read
   with `read_exact` loops and are fragmentation-safe by
   construction. `cargo test`: **164 lib tests (6 new) + 8
-  mock-panel interop tests pass, 6 ignored**.
+  mock-panel interop tests pass, 6 ignored**. ⚠ The mux
+  verification claims in this entry were later found WRONG
+  (the hand-rolled test client spoke the same incorrect
+  framing as the implementation) — see the next entry.
+- **VLESS Mux framing — second root cause** (live on node 22,
+  Dec 4 2026, after v0.1.2): the user's app still misbehaved
+  — "works at first, then stops/stalls" — and the debug log
+  filled with `mux: unknown frame status session=<large>
+  status=0` (571 in 15 min; the "session ids" were payload
+  bytes). Root cause: the first `mux.rs` framed each frame as
+  `[len][metadata+data combined]`, but in real mux.cool the
+  length covers the METADATA ONLY and the data is a separate
+  `[dataLen][data]` chunk gated by the OptionData bit (see
+  §2). Every data chunk was therefore re-read as a frame
+  header: New-session setup superficially worked, session
+  payload was mangled/dropped, in-flight sessions hung, and
+  the reader desynced into payload bytes. The previous
+  entry's "xray mux 3/3 pass" claim does not hold: its local
+  mux interop test used a hand-rolled client implementing the
+  same wrong grammar, so both sides agreed while real clients
+  failed; in a clean differential testbed the old build fails
+  100% of mux requests from a real xray client (what flowed
+  on the live server was the app's non-mux traffic). Fix:
+  `mux.rs` rewritten to the real grammar with byte-exact
+  consumption for every frame kind — the data chunk is always
+  consumed when OptionData is set (including End / KeepAlive /
+  unknown-status / unknown-session frames, so nothing can
+  desync the stream); metaLen outside 4..=512 is
+  connection-fatal, matching xray; unknown statuses are
+  skipped, not fatal; a Keep for an unknown session is
+  answered with End, as xray does; a duplicate session id
+  replaces the old session; XUDP GlobalID and the Keep-UDP
+  embedded target are parsed; server→client UDP frames carry
+  the packet's source target. Anti-stall hardening (the
+  follow-up requirement): session delivery uses a bounded
+  send timeout — a dead session task is pruned and a stalled
+  one is evicted (abort + End/Error) without affecting other
+  sessions; the mux writer tracks a dead flag so writes after
+  close fail fast with BrokenPipe instead of surfacing as
+  `Sending after closing is not allowed` from the WS layer.
+  Second bug found by the same differential test:
+  `Address::resolve` used only the FIRST DNS answer, so a
+  domain resolving AAAA-first failed every dial on an
+  IPv4-only host (the user's server has IPv6 disabled). New
+  `Address::connect_tcp` tries all answers in order; wired
+  into mux, the VLESS/Trojan dispatch, VMess and Shadowsocks
+  TCP dials (the QUIC protocols still dial via `resolve()` —
+  follow-up). Differential method: xray-core 25.10.15 as a
+  reference VLESS+mux server beside the Rust node behind the
+  same mock panel, driven by a real xray client
+  (`mux.enabled`, concurrency 8) through a hand-rolled SOCKS5
+  driver — NOTE: curl silently bypasses `-x` in this sandbox
+  (harness fetch interception + `no_proxy`), so curl-based
+  local checks are not evidence. Scenarios, all matching the
+  reference after the fix: domain and IP targets, 5 MiB
+  download (md5-verified), 20 sequential, 10 parallel, 60
+  sequential over one mux connection, a slow in-flight
+  download with 20 parallel smalls, and dead-target sessions
+  interleaved with healthy ones (isolation verified); node
+  logs show ZERO `unknown frame status` lines, and a wire
+  capture of the fixed server's output is byte-conformant
+  with the reference (`[metaLen=4]` Keep + separate data
+  chunk, meta-only End). Control: sing-box `multiplex` is NOT
+  mux.cool (smux/yamux/h2mux to `sp.mux.sing-box.arpa`) —
+  verified to fail identically against xray's own server, so
+  no mux.cool node can serve it. UDP-over-mux is implemented
+  per the xray source (XUDP, per-packet targets) but its
+  end-to-end interop test is `#[ignore]`d: this sandbox
+  blocks ALL UDP `send_to` (EPERM), verified at the first
+  hop. `cargo test`: **169 lib tests (9 mux tests incl.
+  captured-real-frame parsing, unknown-status no-desync and
+  stall-eviction) + 9 mock-panel interop tests pass (incl. a
+  differential test driving a real xray mux client
+  end-to-end), 7 ignored; clippy `-D warnings` and
+  `cargo fmt --check` clean**.
 - **SNI fallback routing (xray `fallbacks`) — done** (Phase 1 of
   the `rust-rewrite` follow-ups): 3-level SNI/ALPN/path match,
   panel `fallbacks` array or `tls_settings.dest` catch-all,

@@ -136,6 +136,42 @@ impl Address {
             }
         }
     }
+
+    /// Resolve to ALL candidate addresses, in resolver order.
+    pub async fn resolve_all(&self, port: u16) -> Result<Vec<SocketAddr>, Error> {
+        match self {
+            Address::Ipv4(ip) => Ok(vec![SocketAddr::new(IpAddr::V4(*ip), port)]),
+            Address::Ipv6(ip) => Ok(vec![SocketAddr::new(IpAddr::V6(*ip), port)]),
+            Address::Domain(d) => {
+                let addrs: Vec<SocketAddr> =
+                    tokio::net::lookup_host((d.as_str(), port)).await?.collect();
+                if addrs.is_empty() {
+                    return Err(Error::Proxy(format!("dns: no address for {d}")));
+                }
+                Ok(addrs)
+            }
+        }
+    }
+
+    /// Dial TCP, trying every resolved address in order until
+    /// one connects. A domain whose first address is unusable
+    /// (the classic case: an AAAA record on an IPv4-only host, or
+    /// a dual-stack name whose v6 path is broken) must not fail
+    /// the connection — xray's freedom outbound falls through to
+    /// the next address the same way. [`Address::resolve`] keeps
+    /// the first answer only and is for UDP, where there is no
+    /// connection to fall back on.
+    pub async fn connect_tcp(&self, port: u16) -> Result<TcpStream, Error> {
+        let addrs = self.resolve_all(port).await?;
+        let mut last_err: Option<std::io::Error> = None;
+        for addr in addrs {
+            match TcpStream::connect(addr).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(Error::Io(last_err.expect("at least one address")))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -617,8 +653,7 @@ impl VlessHandler {
                 )));
             }
         }
-        let addr = req.address.resolve(req.port).await?;
-        let mut upstream = TcpStream::connect(addr).await?;
+        let mut upstream = req.address.connect_tcp(req.port).await?;
         // Bytes already read past the header belong to the first
         // data packet. Vision clients pad that packet (UUID prefix +
         // length-prefixed blocks); the unpadder strips the padding
@@ -707,8 +742,7 @@ impl TrojanHandler {
                 "trojan: only CONNECT is implemented (no UDP)".into(),
             ));
         }
-        let addr = req.address.resolve(req.port).await?;
-        let mut upstream = TcpStream::connect(addr).await?;
+        let mut upstream = req.address.connect_tcp(req.port).await?;
         let extra = prefix[header_len..].to_vec();
         if !extra.is_empty() {
             upstream.write_all(&extra).await?;
