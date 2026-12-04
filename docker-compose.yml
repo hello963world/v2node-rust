@@ -14,5 +14,12 @@ services:
     container_name: v2node
     restart: unless-stopped
     network_mode: host
+    # Cap the container log so the disk can never fill with logs:
+    # at most 3 files x 10 MB.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - ./config.json:/etc/v2node/config.json:ro
