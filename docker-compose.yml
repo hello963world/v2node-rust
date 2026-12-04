@@ -1,0 +1,18 @@
+# Run v2node-rust with Docker.
+#
+# 1. Put your node config at ./config.json (same format as the
+#    binary install: Log + Nodes with ApiHost / NodeID / ApiKey).
+# 2. docker compose up -d
+#
+# Host networking is used so the node inbounds listen directly on
+# the host (no port publishing needed for the panel-configured
+# ports) and UDP/QUIC protocols work without extra config.
+
+services:
+  v2node:
+    image: ghcr.io/hello963world/v2node-rust:latest
+    container_name: v2node
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./config.json:/etc/v2node/config.json:ro

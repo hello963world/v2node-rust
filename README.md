@@ -121,6 +121,21 @@ cd v2node-linux-64
 ./v2node server --config /etc/v2node/config.json
 ```
 
+### With Docker
+
+The image is published to GHCR on every release
+(`ghcr.io/hello963world/v2node-rust`). Put your node config at
+`./config.json` and use the bundled `docker-compose.yml`:
+
+```sh
+docker compose up -d
+docker compose logs -f
+```
+
+The compose file uses host networking and mounts `config.json`
+read-only at `/etc/v2node/config.json`. To build the image
+yourself: `docker build -t v2node-rust .`
+
 ### From source
 
 Requires a Rust toolchain (1.95+; CI uses stable).
