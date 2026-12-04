@@ -1,4 +1,4 @@
-module github.com/wyx2685/v2node
+module github.com/hello963world/v2node-rust
 
 go 1.27.3
 

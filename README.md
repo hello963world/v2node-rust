@@ -14,7 +14,7 @@ wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/
 
 ## Build
 ``` bash
-GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'github.com/wyx2685/v2node/cmd.version=$version' -s -w -buildid="
+GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'github.com/hello963world/v2node-rust/cmd.version=$version' -s -w -buildid="
 ```
 
 ## Stars Growth History

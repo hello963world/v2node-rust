@@ -11,10 +11,10 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"github.com/wyx2685/v2node/conf"
-	"github.com/wyx2685/v2node/core"
-	"github.com/wyx2685/v2node/limiter"
-	"github.com/wyx2685/v2node/node"
+	"github.com/hello963world/v2node-rust/conf"
+	"github.com/hello963world/v2node-rust/core"
+	"github.com/hello963world/v2node-rust/limiter"
+	"github.com/hello963world/v2node-rust/node"
 )
 
 var (
