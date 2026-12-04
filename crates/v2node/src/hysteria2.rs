@@ -1512,10 +1512,17 @@ mod tests {
         send.write_all(&encode_tcp_request(&target, &[]))
             .await
             .unwrap();
-        // TCPResponse: status 0, empty message, no padding.
-        let mut head = [0u8; 3];
-        recv.read_exact(&mut head).await.unwrap();
-        assert_eq!(head, [0, 0, 0]);
+        // TCPResponse: [status][varint msg len][msg][varint pad len][pad].
+        // The server answers "Connected" with no padding.
+        let mut status = [0u8; 1];
+        recv.read_exact(&mut status).await.unwrap();
+        assert_eq!(status[0], 0);
+        let msg_len = crate::quic::read_varint(&mut recv).await.unwrap() as usize;
+        let mut msg = vec![0u8; msg_len];
+        recv.read_exact(&mut msg).await.unwrap();
+        assert_eq!(&msg, b"Connected");
+        let pad_len = crate::quic::read_varint(&mut recv).await.unwrap();
+        assert_eq!(pad_len, 0);
         send.write_all(b"hello").await.unwrap();
         let mut buf = [0u8; 5];
         recv.read_exact(&mut buf).await.unwrap();
