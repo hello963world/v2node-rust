@@ -5,7 +5,18 @@ Full documentation: [DOCS.md](DOCS.md).
 
 ## Install
 
-### One-click
+### Easy install with Docker (recommended)
+
+```sh
+wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/install-docker.sh && bash install-docker.sh
+```
+
+Installs Docker and all prerequisites if needed, asks for your
+panel address, node ID and node key, then pulls the official
+image (`ghcr.io/hello963world/v2node-rust`) and starts the node.
+Non-interactive: `bash install-docker.sh --api-host URL --node-id N --api-key KEY`
+
+### One-click (systemd)
 
 ```sh
 wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/install.sh && bash install.sh
