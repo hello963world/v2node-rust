@@ -791,6 +791,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         })
     }
 

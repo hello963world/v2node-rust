@@ -1069,6 +1069,7 @@ impl crate::proxy::InboundHandler for ShadowsocksHandler {
         &self,
         stream: S,
         ctx: Arc<InboundCtx>,
+        _meta: &crate::fallback::ConnMeta,
     ) -> impl std::future::Future<Output = Result<(), Error>> + Send
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -1268,6 +1269,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         })
     }
 

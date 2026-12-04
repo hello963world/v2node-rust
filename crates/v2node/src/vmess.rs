@@ -318,10 +318,7 @@ pub fn seal_request_header(
     auth_id: &[u8; 16],
     nonce: &[u8; 8],
 ) -> Vec<u8> {
-    let len_key = kdf16(
-        cmd_key,
-        &[b"VMess Header AEAD Key_Length", auth_id, nonce],
-    );
+    let len_key = kdf16(cmd_key, &[b"VMess Header AEAD Key_Length", auth_id, nonce]);
     let len_nonce = kdf12(
         cmd_key,
         &[b"VMess Header AEAD Nonce_Length", auth_id, nonce],
@@ -362,10 +359,7 @@ pub fn open_header_length(
     nonce: &[u8; 8],
     sealed_len: &[u8; 18],
 ) -> Result<u16, Error> {
-    let len_key = kdf16(
-        cmd_key,
-        &[b"VMess Header AEAD Key_Length", auth_id, nonce],
-    );
+    let len_key = kdf16(cmd_key, &[b"VMess Header AEAD Key_Length", auth_id, nonce]);
     let len_nonce = kdf12(
         cmd_key,
         &[b"VMess Header AEAD Nonce_Length", auth_id, nonce],
@@ -487,7 +481,9 @@ pub fn parse_plain_header(buf: &[u8]) -> Result<VmessRequest, Error> {
         (0, Address::Domain("v1.mux.cool".into()), 38)
     } else {
         if buf.len() < 41 {
-            return Err(Error::Proxy("vmess: header too short for port/address".into()));
+            return Err(Error::Proxy(
+                "vmess: header too short for port/address".into(),
+            ));
         }
         let port = u16::from_be_bytes([buf[38], buf[39]]);
         let (address, consumed) = Address::parse(buf, 40)?;
@@ -1024,12 +1020,7 @@ impl VmessReplay {
 
     /// Returns `false` if this `(user, bodyKey, bodyIV)` session
     /// was already seen.
-    pub fn check_session(
-        &mut self,
-        user: [u8; 16],
-        body_key: [u8; 16],
-        body_iv: [u8; 16],
-    ) -> bool {
+    pub fn check_session(&mut self, user: [u8; 16], body_key: [u8; 16], body_iv: [u8; 16]) -> bool {
         let now = Instant::now();
         self.prune(now);
         let key = (user, body_key, body_iv);
@@ -1054,6 +1045,7 @@ impl InboundHandler for VmessHandler {
         &self,
         stream: S,
         ctx: Arc<InboundCtx>,
+        _meta: &crate::fallback::ConnMeta,
     ) -> impl std::future::Future<Output = Result<(), Error>> + Send
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -1135,9 +1127,7 @@ impl VmessHandler {
             }
             CMD_TCP => {}
             other => {
-                return Err(Error::Proxy(format!(
-                    "vmess: unknown command {other}"
-                )));
+                return Err(Error::Proxy(format!("vmess: unknown command {other}")));
             }
         }
         if !req.chunk_stream() {
@@ -1200,12 +1190,11 @@ where
 
     // Client -> upstream: decrypt chunks, forward plaintext.
     let up_task = tokio::spawn(async move {
-        let mut reader = match ChunkReader::new(
-            client_rd, sec, &body_key, &body_iv, &body_key, option,
-        ) {
-            Ok(r) => r,
-            Err(_) => return 0u64,
-        };
+        let mut reader =
+            match ChunkReader::new(client_rd, sec, &body_key, &body_iv, &body_key, option) {
+                Ok(r) => r,
+                Err(_) => return 0u64,
+            };
         let mut total: u64 = 0;
         loop {
             match reader.next_chunk().await {
@@ -1232,12 +1221,11 @@ where
 
     // Upstream -> client: seal plaintext into chunks.
     let down_task = tokio::spawn(async move {
-        let mut writer = match ChunkWriter::new(
-            client_wr, sec, &resp_key, &resp_iv, &body_key, option,
-        ) {
-            Ok(w) => w,
-            Err(_) => return 0u64,
-        };
+        let mut writer =
+            match ChunkWriter::new(client_wr, sec, &resp_key, &resp_iv, &body_key, option) {
+                Ok(w) => w,
+                Err(_) => return 0u64,
+            };
         let mut total: u64 = 0;
         let mut buf = Box::new([0u8; WRITE_CHUNK_PLAIN]);
         let mut up_rd = up_rd;
@@ -1294,12 +1282,10 @@ mod tests {
     // these are cross-implementation (Python port vs Rust) checks.
     const UUID_STR: &str = "00112233-4455-6677-8899-aabbccddeeff";
     const UUID_BYTES: [u8; 16] = [
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-        0xee, 0xff,
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
     ];
-    const BODY_IV: [u8; 16] = [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    ];
+    const BODY_IV: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     const BODY_KEY: [u8; 16] = [
         16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
     ];
@@ -1384,8 +1370,8 @@ mod tests {
             hex("4956ee0376ea2ed789ef5a9574dbd77debc318fc2016688f9bd97940f71c8897decaa0a1a2a3a4a5a6a74c97c27d62184ecd8a085fb9dcc7a839d99253c9f5425a43bafe2fe75de0dcd9b50bc36a53022ba9ccd7be7d150bb4d299707a51abf4ac0b6c92b89891520697d78ddc5a4f235b9d86").as_slice()
         );
         // Open it back through the server-side path.
-        let len = open_header_length(&ck, &auth_id, &NONCE, sealed[16..34].try_into().unwrap())
-            .unwrap();
+        let len =
+            open_header_length(&ck, &auth_id, &NONCE, sealed[16..34].try_into().unwrap()).unwrap();
         assert_eq!(len as usize, plain.len());
         let opened = open_header(&ck, &auth_id, &NONCE, &sealed[42..]).unwrap();
         assert_eq!(opened, plain);
@@ -1464,9 +1450,13 @@ mod tests {
         let sealed = seal_response_header(&BODY_KEY, &BODY_IV, 0x5a);
         assert_eq!(
             sealed.as_slice(),
-            hex("9bdfb1639712b6a6348d0087b8d1af379ecf68afb5ebda5d6e4dc9c0f1e136aaf13fa36c72e1").as_slice()
+            hex("9bdfb1639712b6a6348d0087b8d1af379ecf68afb5ebda5d6e4dc9c0f1e136aaf13fa36c72e1")
+                .as_slice()
         );
-        assert_eq!(open_response_header(&BODY_KEY, &BODY_IV, &sealed).unwrap(), 0x5a);
+        assert_eq!(
+            open_response_header(&BODY_KEY, &BODY_IV, &sealed).unwrap(),
+            0x5a
+        );
         assert!(open_response_header(&BODY_KEY, &[0u8; 16], &sealed).is_err());
     }
 
@@ -1495,7 +1485,10 @@ mod tests {
             0x01,
         )
         .unwrap();
-        assert_eq!(reader.next_chunk().await.unwrap().as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(
+            reader.next_chunk().await.unwrap().as_deref(),
+            Some(b"hello".as_slice())
+        );
         assert_eq!(reader.next_chunk().await.unwrap(), None);
 
         // ChaCha20-Poly1305 "hello", count 0.
@@ -1510,7 +1503,10 @@ mod tests {
         )
         .unwrap();
         // One chunk then EOF (no terminator in this vector).
-        assert_eq!(reader.next_chunk().await.unwrap().as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(
+            reader.next_chunk().await.unwrap().as_deref(),
+            Some(b"hello".as_slice())
+        );
 
         // Masked + padded "hello" (options S|M|P), pad is 8 zero bytes.
         let wire = hex("195bc76e58df1d1b6686ac14fce9bcc0f768b9c8beb10f0000000000000000");
@@ -1523,10 +1519,14 @@ mod tests {
             0x0d,
         )
         .unwrap();
-        assert_eq!(reader.next_chunk().await.unwrap().as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(
+            reader.next_chunk().await.unwrap().as_deref(),
+            Some(b"hello".as_slice())
+        );
 
         // Authenticated-length "hello" (options S|A).
-        let wire = hex("a81f0b658605d9d5ea01c3c19e40bfac7f0cc76e58df1d1b6686ac14fce9bcc0f768b9c8beb10f");
+        let wire =
+            hex("a81f0b658605d9d5ea01c3c19e40bfac7f0cc76e58df1d1b6686ac14fce9bcc0f768b9c8beb10f");
         let mut reader = ChunkReader::new(
             std::io::Cursor::new(wire),
             VmessSecurity::Aes128Gcm,
@@ -1536,7 +1536,10 @@ mod tests {
             0x11,
         )
         .unwrap();
-        assert_eq!(reader.next_chunk().await.unwrap().as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(
+            reader.next_chunk().await.unwrap().as_deref(),
+            Some(b"hello".as_slice())
+        );
     }
 
     /// In-memory round-trip of the chunk codec for every option
@@ -1550,8 +1553,9 @@ mod tests {
                 let (a, b) = tokio::io::duplex(1 << 20);
                 let payload_clone = payload.clone();
                 let writer_task = tokio::spawn(async move {
-                    let mut w = ChunkWriter::new(a, security, &BODY_KEY, &BODY_IV, &BODY_KEY, option)
-                        .unwrap();
+                    let mut w =
+                        ChunkWriter::new(a, security, &BODY_KEY, &BODY_IV, &BODY_KEY, option)
+                            .unwrap();
                     w.write_chunk(&payload_clone).await.unwrap();
                     w.finish().await.unwrap();
                     w.flush().await.unwrap();
@@ -1594,6 +1598,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         })
     }
 
@@ -1628,19 +1633,41 @@ mod tests {
         let ck = cmd_key(uuid);
         let auth_id = create_auth_id(&ck, unix_now_secs(), [0x11, 0x22, 0x33, 0x44]);
         let plain = build_plain_header(
-            &body_iv, &body_key, 0x5a, option, security, command, port, &address, &[],
+            &body_iv,
+            &body_key,
+            0x5a,
+            option,
+            security,
+            command,
+            port,
+            &address,
+            &[],
         );
-        seal_request_header(&ck, &plain, &auth_id, &[0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7])
+        seal_request_header(
+            &ck,
+            &plain,
+            &auth_id,
+            &[0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7],
+        )
     }
 
     /// Full client flow against the handler over a duplex stream:
     /// header + one body chunk + terminator, then read the
     /// response header and the echoed chunk.
-    async fn run_e2e(security: VmessSecurity, option: u8, ctx: Arc<InboundCtx>, upstream_port: u16) {
+    async fn run_e2e(
+        security: VmessSecurity,
+        option: u8,
+        ctx: Arc<InboundCtx>,
+        upstream_port: u16,
+    ) {
         let (client, server) = tokio::io::duplex(1 << 16);
         let handler = Handler::Vmess(VmessHandler);
         let ctx2 = Arc::clone(&ctx);
-        let handler_task = tokio::spawn(async move { handler.handle(server, ctx2).await });
+        let handler_task = tokio::spawn(async move {
+            handler
+                .handle(server, ctx2, &crate::fallback::ConnMeta::empty())
+                .await
+        });
         let (mut crd, mut cwr) = tokio::io::split(client);
         let header = build_request(
             &UUID_BYTES,
@@ -1669,8 +1696,8 @@ mod tests {
         );
         // Response body chunks.
         let (resp_key, resp_iv) = response_body_key_iv(&BODY_KEY, &BODY_IV);
-        let mut reader = ChunkReader::new(crd, security, &resp_key, &resp_iv, &BODY_KEY, option)
-            .unwrap();
+        let mut reader =
+            ChunkReader::new(crd, security, &resp_key, &resp_iv, &BODY_KEY, option).unwrap();
         assert_eq!(
             reader.next_chunk().await.unwrap().as_deref(),
             Some(b"hello vmess".as_slice())
@@ -1746,7 +1773,11 @@ mod tests {
             let (client, server) = tokio::io::duplex(1 << 16);
             let handler = Handler::Vmess(VmessHandler);
             let ctx2 = Arc::clone(&ctx);
-            let task = tokio::spawn(async move { handler.handle(server, ctx2).await });
+            let task = tokio::spawn(async move {
+                handler
+                    .handle(server, ctx2, &crate::fallback::ConnMeta::empty())
+                    .await
+            });
             let mut cwr = client;
             let header = build_request(
                 &[0x99u8; 16],
@@ -1771,7 +1802,11 @@ mod tests {
             let (client, server) = tokio::io::duplex(1 << 16);
             let handler = Handler::Vmess(VmessHandler);
             let ctx2 = Arc::clone(&ctx);
-            let task = tokio::spawn(async move { handler.handle(server, ctx2).await });
+            let task = tokio::spawn(async move {
+                handler
+                    .handle(server, ctx2, &crate::fallback::ConnMeta::empty())
+                    .await
+            });
             let mut cwr = client;
             let header = build_request(
                 &UUID_BYTES,
@@ -1788,7 +1823,10 @@ mod tests {
                 .await
                 .expect("handler did not finish")
                 .unwrap();
-            assert!(result.is_err(), "UDP command must be rejected, got {result:?}");
+            assert!(
+                result.is_err(),
+                "UDP command must be rejected, got {result:?}"
+            );
         }
 
         // Replay: the exact same request bytes twice on one ctx.
@@ -1820,7 +1858,11 @@ mod tests {
                 let (client, server) = tokio::io::duplex(1 << 16);
                 let handler = Handler::Vmess(VmessHandler);
                 let ctx2 = Arc::clone(&ctx);
-                let task = tokio::spawn(async move { handler.handle(server, ctx2).await });
+                let task = tokio::spawn(async move {
+                    handler
+                        .handle(server, ctx2, &crate::fallback::ConnMeta::empty())
+                        .await
+                });
                 let (mut crd, mut cwr) = tokio::io::split(client);
                 cwr.write_all(&fixed_header).await.unwrap();
                 cwr.write_all(&body).await.unwrap();
@@ -1852,7 +1894,11 @@ mod tests {
                 let (client, server) = tokio::io::duplex(1 << 16);
                 let handler = Handler::Vmess(VmessHandler);
                 let ctx2 = Arc::clone(&ctx);
-                let task = tokio::spawn(async move { handler.handle(server, ctx2).await });
+                let task = tokio::spawn(async move {
+                    handler
+                        .handle(server, ctx2, &crate::fallback::ConnMeta::empty())
+                        .await
+                });
                 let mut cwr = client;
                 let _ = cwr.write_all(&fixed_header).await;
                 let _ = cwr.write_all(&body).await;
@@ -1917,8 +1963,8 @@ mod tests {
         use crate::proxy::serve_tls_inbound;
         use tokio_rustls::TlsAcceptor;
 
-        let dir = std::env::temp_dir()
-            .join(format!("v2node-tls-vmess-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("v2node-tls-vmess-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("rcgen self-signed cert");
@@ -1926,11 +1972,9 @@ mod tests {
         let key_path = dir.join("key.pem");
         std::fs::write(&cert_path, certified.cert.pem()).unwrap();
         std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
-        let server_config = crate::tls::load_server_config(
-            cert_path.to_str().unwrap(),
-            key_path.to_str().unwrap(),
-        )
-        .unwrap();
+        let server_config =
+            crate::tls::load_server_config(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
+                .unwrap();
         let acceptor = TlsAcceptor::from(server_config);
 
         let upstream_port = echo_listener().await;

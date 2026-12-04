@@ -383,7 +383,10 @@ async fn handle_connect(
     // Read the Connect header field by field (no BufReader: bytes
     // after the header are proxied payload and must not be over-read).
     let mut head = [0u8; 2];
-    if recv.read_exact(&mut head).await.is_err() || head[0] != TUIC_VERSION || head[1] != CMD_CONNECT {
+    if recv.read_exact(&mut head).await.is_err()
+        || head[0] != TUIC_VERSION
+        || head[1] != CMD_CONNECT
+    {
         return;
     }
     let mut atype = [0u8; 1];
@@ -401,13 +404,7 @@ async fn handle_connect(
     if !shared.wait_for_auth(Duration::from_secs(5)).await {
         return;
     }
-    let auth_id = shared
-        .state
-        .auth
-        .lock()
-        .await
-        .clone()
-        .unwrap_or_default();
+    let auth_id = shared.state.auth.lock().await.clone().unwrap_or_default();
     let target = match address.resolve(port).await {
         Ok(a) => a,
         Err(_) => return,
@@ -680,7 +677,9 @@ pub async fn handle_connection(
         state: Arc::new(TuicConnState::default()),
     });
     if shared.cfg.zero_rtt_handshake {
-        tracing::debug!("tuic: zero_rtt_handshake requested (quinn handles 0-RTT via session resumption)");
+        tracing::debug!(
+            "tuic: zero_rtt_handshake requested (quinn handles 0-RTT via session resumption)"
+        );
     }
     let shared_bi = Arc::clone(&shared);
     let conn_bi = conn.clone();
@@ -748,10 +747,7 @@ mod tests {
         let cases = [
             TuicAddress::Addr(Address::Domain("example.com".into()), 443),
             TuicAddress::Addr(Address::Ipv4("127.0.0.1".parse().unwrap()), 8080),
-            TuicAddress::Addr(
-                Address::Ipv6("2001:db8::1".parse().unwrap()),
-                53,
-            ),
+            TuicAddress::Addr(Address::Ipv6("2001:db8::1".parse().unwrap()), 53),
             TuicAddress::None,
         ];
         for addr in cases {
@@ -784,7 +780,10 @@ mod tests {
         assert_eq!(parsed.payload.as_ref(), b"hello");
 
         let connect = encode_connect(&addr);
-        assert_eq!(connect, [vec![TUIC_VERSION, CMD_CONNECT], encode_tuic_address(&addr)].concat());
+        assert_eq!(
+            connect,
+            [vec![TUIC_VERSION, CMD_CONNECT], encode_tuic_address(&addr)].concat()
+        );
     }
 
     /// End-to-end: Authenticate (TLS exporter token) + Connect to a
@@ -850,6 +849,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         });
         tokio::spawn(async move {
             let _ = quic::serve_quic_inbound(
@@ -861,8 +861,7 @@ mod tests {
             .await;
         });
 
-        let client_conn =
-            crate::quic::tests::test_quinn_client(server_addr, &[b"tuic"]).await;
+        let client_conn = crate::quic::tests::test_quinn_client(server_addr, &[b"tuic"]).await;
 
         // 1. Authenticate with the TLS-exporter token.
         let token = {
@@ -893,8 +892,7 @@ mod tests {
         drop(recv);
 
         // 3. Native-mode UDP packet round-trip.
-        let addr =
-            TuicAddress::Addr(Address::Ipv4("127.0.0.1".parse().unwrap()), udp_echo_port);
+        let addr = TuicAddress::Addr(Address::Ipv4("127.0.0.1".parse().unwrap()), udp_echo_port);
         let frame = encode_packet(3, 1, 1, 0, &addr, b"ping");
         client_conn.send_datagram(Bytes::from(frame)).unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(5), client_conn.read_datagram())
@@ -946,6 +944,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         });
         tokio::spawn(async move {
             let _ = quic::serve_quic_inbound(
@@ -957,8 +956,7 @@ mod tests {
             .await;
         });
 
-        let client_conn =
-            crate::quic::tests::test_quinn_client(server_addr, &[b"tuic"]).await;
+        let client_conn = crate::quic::tests::test_quinn_client(server_addr, &[b"tuic"]).await;
         // Authenticate with a token derived from the WRONG password.
         let mut bad_token = [0u8; 32];
         client_conn
@@ -974,7 +972,10 @@ mod tests {
         // The server closes the connection on auth failure; the
         // client side should observe the close promptly.
         let closed = tokio::time::timeout(Duration::from_secs(5), client_conn.closed()).await;
-        assert!(closed.is_ok(), "server did not close the connection after bad auth");
+        assert!(
+            closed.is_ok(),
+            "server did not close the connection after bad auth"
+        );
 
         // An echo upstream exists but must never be reached; assert
         // the connection is gone instead of probing the upstream.

@@ -56,9 +56,11 @@ impl TokenBucket {
         }
         let add = ((now - last) as f64 / 1000.0 * self.rate_per_sec as f64) as u64;
         if add > 0 {
-            let _ = self.tokens.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                Some(t.saturating_add(add).min(self.capacity))
-            });
+            let _ = self
+                .tokens
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+                    Some(t.saturating_add(add).min(self.capacity))
+                });
         }
     }
 

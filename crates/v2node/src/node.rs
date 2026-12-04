@@ -255,9 +255,9 @@ impl NodeController {
                         &info.cert.key_file,
                         alpn,
                     ) {
-                        Ok(config) => crate::proxy::Security::Tls(
-                            tokio_rustls::TlsAcceptor::from(config),
-                        ),
+                        Ok(config) => {
+                            crate::proxy::Security::Tls(tokio_rustls::TlsAcceptor::from(config))
+                        }
                         Err(e) => {
                             tracing::error!(error = %e, protocol = %info.node_type, "failed to load TLS certificate; node will sync but not serve");
                             return;
@@ -306,6 +306,19 @@ impl NodeController {
             tracing::error!(listen = %listen, "failed to bind inbound");
             return;
         };
+        // SNI fallback table (xray `fallbacks`, see `fallback.rs`):
+        // the panel's `fallbacks` array when present, else the
+        // TLS node's `tls_settings.dest` as a single catch-all
+        // (for `security == 1` that field is otherwise unused).
+        // REALITY nodes get their panel fallbacks if any; their
+        // dest fallback already happens inside `reality::accept`.
+        let fallbacks = if !info.common.fallbacks.is_empty() {
+            crate::fallback::FallbackRouter::from_config(&info.common.fallbacks)
+        } else if info.security == 1 {
+            crate::fallback::FallbackRouter::catch_all(&info.common.tls_settings.dest)
+        } else {
+            None
+        };
         let ctx = Arc::new(crate::proxy::InboundCtx {
             users: Arc::clone(&self.proxy_users),
             traffic: Arc::clone(&self.traffic),
@@ -316,6 +329,7 @@ impl NodeController {
             flow,
             is_tls,
             network: network.to_string(),
+            fallbacks,
         });
         let protocol = info.node_type.clone();
         // UDP relay on the same port (Phase 3a): Shadowsocks serves
@@ -347,8 +361,7 @@ impl NodeController {
         };
         tracing::info!(listen = %listen, protocol = %protocol, security = security_name, network = %network, "inbound listening");
         tokio::spawn(async move {
-            if let Err(e) =
-                crate::proxy::serve(&protocol, listener, ctx, transport, security).await
+            if let Err(e) = crate::proxy::serve(&protocol, listener, ctx, transport, security).await
             {
                 tracing::error!(error = %e, "inbound stopped");
             }
@@ -418,14 +431,15 @@ impl NodeController {
         } else {
             &info.common.listen_ip
         };
-        let addr: std::net::SocketAddr =
-            match format!("{listen_ip}:{}", info.common.server_port).parse() {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::error!(error = %e, protocol = %protocol, "invalid QUIC listen address; node will sync but not serve");
-                    return;
-                }
-            };
+        let addr: std::net::SocketAddr = match format!("{listen_ip}:{}", info.common.server_port)
+            .parse()
+        {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::error!(error = %e, protocol = %protocol, "invalid QUIC listen address; node will sync but not serve");
+                return;
+            }
+        };
         let endpoint = match quinn::Endpoint::server(server_config, addr) {
             Ok(e) => e,
             Err(e) => {
@@ -443,6 +457,7 @@ impl NodeController {
             flow: String::new(),
             is_tls: true,
             network: protocol.to_string(),
+            fallbacks: None,
         });
         let proto = protocol.to_string();
         tracing::info!(listen = %addr, protocol = %proto, security = "tls", "QUIC inbound listening");
@@ -502,11 +517,8 @@ impl NodeController {
         }
         state.users = new_users;
         // Keep the proxy's user set and limiters in sync.
-        let proxy_users: HashMap<String, i64> = state
-            .users
-            .iter()
-            .map(|u| (u.uuid.clone(), u.id))
-            .collect();
+        let proxy_users: HashMap<String, i64> =
+            state.users.iter().map(|u| (u.uuid.clone(), u.id)).collect();
         *self.proxy_users.write().await = proxy_users;
         *self.proxy_limiters.write().await = state.limiters.clone();
     }
@@ -576,11 +588,7 @@ impl NodeController {
         if !online.is_empty() {
             let total: usize = online.values().map(|v| v.len()).sum();
             match self.client.report_node_online_users(&online).await {
-                Ok(()) => tracing::info!(
-                    "total {} online users, {} reported",
-                    total,
-                    online.len()
-                ),
+                Ok(()) => tracing::info!("total {} online users, {} reported", total, online.len()),
                 Err(e) => tracing::info!(error = %e, "report online users failed"),
             }
         }

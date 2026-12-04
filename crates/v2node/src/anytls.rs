@@ -252,10 +252,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> SessionShared<W> {
     /// data = error message.
     async fn send_synack(&self, stream_id: u32, error: Option<&str>) {
         let data = error.map(str::as_bytes).unwrap_or(&[]);
-        let _ = self
-            .writer
-            .write_frame(CMD_SYNACK, stream_id, data)
-            .await;
+        let _ = self.writer.write_frame(CMD_SYNACK, stream_id, data).await;
     }
 
     async fn send_fin(&self, stream_id: u32) {
@@ -287,7 +284,9 @@ async fn stream_task<W: AsyncWrite + Unpin + Send + 'static>(
         Ok(v) => v,
         Err(e) => {
             tracing::debug!(error = %e, "anytls: bad destination address");
-            session.send_synack(stream_id, Some("bad destination address")).await;
+            session
+                .send_synack(stream_id, Some("bad destination address"))
+                .await;
             session.remove_stream(stream_id).await;
             return;
         }
@@ -452,10 +451,7 @@ where
             CMD_WASTE => {}
             CMD_SETTINGS => {
                 let settings = parse_settings(&data);
-                let v: u8 = settings
-                    .get("v")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(1);
+                let v: u8 = settings.get("v").and_then(|s| s.parse().ok()).unwrap_or(1);
                 *session.version.lock().await = v;
                 settings_received = true;
                 if v >= 2 {
@@ -515,7 +511,10 @@ where
                     .write_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[])
                     .await;
             }
-            CMD_HEART_RESPONSE | CMD_ALERT | CMD_SERVER_SETTINGS | CMD_SYNACK
+            CMD_HEART_RESPONSE
+            | CMD_ALERT
+            | CMD_SERVER_SETTINGS
+            | CMD_SYNACK
             | CMD_UPDATE_PADDING_SCHEME => {
                 // Server->client commands (or a client alert): an
                 // alert from the client ends the session.
@@ -541,7 +540,12 @@ where
 pub struct AnyTlsHandler;
 
 impl InboundHandler for AnyTlsHandler {
-    fn handle<S>(&self, stream: S, ctx: Arc<InboundCtx>) -> impl std::future::Future<Output = Result<(), Error>> + Send
+    fn handle<S>(
+        &self,
+        stream: S,
+        ctx: Arc<InboundCtx>,
+        _meta: &crate::fallback::ConnMeta,
+    ) -> impl std::future::Future<Output = Result<(), Error>> + Send
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
@@ -559,18 +563,36 @@ mod tests {
 
     #[test]
     fn frame_header_round_trips() {
-        for (cmd, sid, len) in [(CMD_SYN, 1u32, 0u16), (CMD_PSH, 0xdeadbeef, 65535), (CMD_SETTINGS, 0, 12)] {
+        for (cmd, sid, len) in [
+            (CMD_SYN, 1u32, 0u16),
+            (CMD_PSH, 0xdeadbeef, 65535),
+            (CMD_SETTINGS, 0, 12),
+        ] {
             let encoded = encode_frame_header(cmd, sid, len);
-            assert_eq!(parse_frame_header(&encoded), FrameHeader { cmd, stream_id: sid, length: len });
+            assert_eq!(
+                parse_frame_header(&encoded),
+                FrameHeader {
+                    cmd,
+                    stream_id: sid,
+                    length: len
+                }
+            );
         }
     }
 
     #[test]
     fn settings_round_trips() {
-        let encoded = encode_settings(&[("v", "2"), ("client", "anytls/0.0.1"), ("padding-md5", "abc")]);
+        let encoded = encode_settings(&[
+            ("v", "2"),
+            ("client", "anytls/0.0.1"),
+            ("padding-md5", "abc"),
+        ]);
         let parsed = parse_settings(&encoded);
         assert_eq!(parsed.get("v").map(String::as_str), Some("2"));
-        assert_eq!(parsed.get("client").map(String::as_str), Some("anytls/0.0.1"));
+        assert_eq!(
+            parsed.get("client").map(String::as_str),
+            Some("anytls/0.0.1")
+        );
         assert_eq!(parsed.get("padding-md5").map(String::as_str), Some("abc"));
         assert!(parse_settings(b"garbage without equals").is_empty());
         assert_eq!(parse_settings(b"").len(), 0);
@@ -643,6 +665,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let inbound_port = listener.local_addr().unwrap().port();
@@ -656,7 +679,9 @@ mod tests {
             .with_custom_certificate_verifier(Arc::new(crate::quic::tests::AcceptAnyCert))
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
-        let tcp = TcpStream::connect(("127.0.0.1", inbound_port)).await.unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", inbound_port))
+            .await
+            .unwrap();
         let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let mut tls = connector.connect(server_name, tcp).await.unwrap();
 
@@ -673,11 +698,17 @@ mod tests {
         tls.write_all(&settings).await.unwrap();
         let hdr = read_frame(&mut tls).await;
         assert_eq!(hdr.cmd, CMD_SERVER_SETTINGS);
-        assert_eq!(parse_settings(&hdr.data).get("v").map(String::as_str), Some("2"));
+        assert_eq!(
+            parse_settings(&hdr.data).get("v").map(String::as_str),
+            Some("2")
+        );
 
         // cmdSYN (stream 1), then PSH with the destination.
-        tls.write_all(&encode_frame_header(CMD_SYN, 1, 0)).await.unwrap();
-        let dest = encode_socks_address(&Address::Ipv4("127.0.0.1".parse().unwrap()), upstream_port);
+        tls.write_all(&encode_frame_header(CMD_SYN, 1, 0))
+            .await
+            .unwrap();
+        let dest =
+            encode_socks_address(&Address::Ipv4("127.0.0.1".parse().unwrap()), upstream_port);
         tls.write_all(&encode_frame_header(CMD_PSH, 1, dest.len() as u16))
             .await
             .unwrap();
@@ -689,7 +720,9 @@ mod tests {
         assert!(synack.data.is_empty());
 
         // PSH data -> echo -> PSH echo.
-        tls.write_all(&encode_frame_header(CMD_PSH, 1, 5)).await.unwrap();
+        tls.write_all(&encode_frame_header(CMD_PSH, 1, 5))
+            .await
+            .unwrap();
         tls.write_all(b"hello").await.unwrap();
         let echo = read_frame(&mut tls).await;
         assert_eq!(echo.cmd, CMD_PSH);
@@ -697,7 +730,9 @@ mod tests {
         assert_eq!(echo.data, b"hello");
 
         // FIN the stream, then close.
-        tls.write_all(&encode_frame_header(CMD_FIN, 1, 0)).await.unwrap();
+        tls.write_all(&encode_frame_header(CMD_FIN, 1, 0))
+            .await
+            .unwrap();
         // The server answers with its own FIN after the upstream drains.
         let fin = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut tls)).await;
         assert!(fin.is_ok(), "no server FIN after client FIN");
@@ -748,6 +783,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let inbound_port = listener.local_addr().unwrap().port();
@@ -762,7 +798,9 @@ mod tests {
                 .with_custom_certificate_verifier(Arc::new(crate::quic::tests::AcceptAnyCert))
                 .with_no_client_auth();
             let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
-            let tcp = TcpStream::connect(("127.0.0.1", inbound_port)).await.unwrap();
+            let tcp = TcpStream::connect(("127.0.0.1", inbound_port))
+                .await
+                .unwrap();
             let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
             let mut tls = connector.connect(server_name, tcp).await.unwrap();
             let mut auth = Vec::new();
@@ -771,12 +809,11 @@ mod tests {
             tls.write_all(&auth).await.unwrap();
             // The server closes: reading a frame header must fail.
             let mut hdr = [0u8; FRAME_HEADER_LEN];
-            let res = tokio::time::timeout(
-                Duration::from_secs(5),
-                tls.read_exact(&mut hdr),
-            )
-            .await;
-            assert!(res.is_err() || res.unwrap().is_err(), "bad auth was not rejected");
+            let res = tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut hdr)).await;
+            assert!(
+                res.is_err() || res.unwrap().is_err(),
+                "bad auth was not rejected"
+            );
         }
 
         // 2. v1 session: settings v=1, no server settings, no SYNACK.
@@ -786,7 +823,9 @@ mod tests {
                 .with_custom_certificate_verifier(Arc::new(crate::quic::tests::AcceptAnyCert))
                 .with_no_client_auth();
             let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
-            let tcp = TcpStream::connect(("127.0.0.1", inbound_port)).await.unwrap();
+            let tcp = TcpStream::connect(("127.0.0.1", inbound_port))
+                .await
+                .unwrap();
             let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
             let mut tls = connector.connect(server_name, tcp).await.unwrap();
             let mut auth = Vec::new();
@@ -798,14 +837,18 @@ mod tests {
                 .await
                 .unwrap();
             tls.write_all(&settings).await.unwrap();
-            tls.write_all(&encode_frame_header(CMD_SYN, 1, 0)).await.unwrap();
+            tls.write_all(&encode_frame_header(CMD_SYN, 1, 0))
+                .await
+                .unwrap();
             let dest =
                 encode_socks_address(&Address::Ipv4("127.0.0.1".parse().unwrap()), upstream_port);
             tls.write_all(&encode_frame_header(CMD_PSH, 1, dest.len() as u16))
                 .await
                 .unwrap();
             tls.write_all(&dest).await.unwrap();
-            tls.write_all(&encode_frame_header(CMD_PSH, 1, 5)).await.unwrap();
+            tls.write_all(&encode_frame_header(CMD_PSH, 1, 5))
+                .await
+                .unwrap();
             tls.write_all(b"world").await.unwrap();
             // First frame back must be the PSH echo (no SYNACK in v1).
             let echo = read_frame(&mut tls).await;
@@ -839,6 +882,7 @@ mod tests {
             flow: String::new(),
             is_tls: false,
             network: "tcp".to_string(),
+            fallbacks: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let inbound_port = listener.local_addr().unwrap().port();
@@ -851,14 +895,18 @@ mod tests {
             .with_custom_certificate_verifier(Arc::new(crate::quic::tests::AcceptAnyCert))
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
-        let tcp = TcpStream::connect(("127.0.0.1", inbound_port)).await.unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", inbound_port))
+            .await
+            .unwrap();
         let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let mut tls = connector.connect(server_name, tcp).await.unwrap();
         let mut auth = Vec::new();
         auth.extend_from_slice(&password_hash(&uuid_str));
         auth.extend_from_slice(&0u16.to_be_bytes());
         tls.write_all(&auth).await.unwrap();
-        tls.write_all(&encode_frame_header(CMD_SYN, 1, 0)).await.unwrap();
+        tls.write_all(&encode_frame_header(CMD_SYN, 1, 0))
+            .await
+            .unwrap();
         let frame = read_frame(&mut tls).await;
         assert_eq!(frame.cmd, CMD_ALERT);
         assert!(frame.data.windows(5).any(|w| w == b"SYN b") || !frame.data.is_empty());

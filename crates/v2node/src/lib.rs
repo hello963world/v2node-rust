@@ -11,6 +11,7 @@ pub mod cli;
 pub mod config;
 pub mod dispatcher;
 pub mod error;
+pub mod fallback;
 pub mod hysteria2;
 pub mod limiter;
 pub mod logging;

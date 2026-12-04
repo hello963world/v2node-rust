@@ -128,9 +128,8 @@ impl RealityConfig {
     /// when the node's transport is gRPC (which needs HTTP/2).
     pub fn from_settings(s: &TlsSettings, alpn_h2: bool) -> Result<Self, Error> {
         // Private key: base64 (standard first, then URL-safe).
-        let raw = decode_b64(&s.private_key).ok_or_else(|| {
-            Error::Config("reality: private_key is not valid base64".into())
-        })?;
+        let raw = decode_b64(&s.private_key)
+            .ok_or_else(|| Error::Config("reality: private_key is not valid base64".into()))?;
         if raw.len() != 32 {
             return Err(Error::Config(format!(
                 "reality: private_key must decode to 32 bytes, got {}",
@@ -145,9 +144,8 @@ impl RealityConfig {
             if id.is_empty() {
                 continue;
             }
-            let bytes = hex_decode(&id).ok_or_else(|| {
-                Error::Config(format!("reality: short_id {id:?} is not hex"))
-            })?;
+            let bytes = hex_decode(&id)
+                .ok_or_else(|| Error::Config(format!("reality: short_id {id:?} is not hex")))?;
             if bytes.len() > 8 {
                 return Err(Error::Config(format!(
                     "reality: short_id {id:?} is longer than 8 bytes"
@@ -230,12 +228,8 @@ pub async fn accept(tcp: TcpStream, cfg: &Arc<RealityConfig>) -> Result<RealityA
     let prefixed = PrefixedStream::new(buf, tcp);
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(prefixed)).await {
         Ok(Ok(tls)) => Ok(RealityAccept::Proxied(Box::new(tls))),
-        Ok(Err(e)) => Err(Error::Proxy(format!(
-            "reality: TLS handshake failed: {e}"
-        ))),
-        Err(_) => Err(Error::Proxy(
-            "reality: TLS handshake timed out".into(),
-        )),
+        Ok(Err(e)) => Err(Error::Proxy(format!("reality: TLS handshake failed: {e}"))),
+        Err(_) => Err(Error::Proxy("reality: TLS handshake timed out".into())),
     }
 }
 
@@ -442,9 +436,7 @@ pub fn parse_client_hello_fields(msg: &[u8]) -> Result<ClientHelloInfo, Error> {
         pos += elen;
     }
     if !has_tls13 {
-        return Err(Error::Proxy(
-            "reality: client did not offer TLS 1.3".into(),
-        ));
+        return Err(Error::Proxy("reality: client did not offer TLS 1.3".into()));
     }
     let Some(ephemeral_pubkey) = ephemeral else {
         return Err(Error::Proxy(
@@ -561,7 +553,11 @@ pub fn verify_client_hello(info: &ClientHelloInfo, cfg: &RealityConfig) -> Resul
 /// Fallback: connect to `dest`, optionally prepend a PROXY
 /// protocol header, replay the buffered bytes verbatim, then copy
 /// bidirectionally until close.
-async fn fallback(tcp: TcpStream, buf: Vec<u8>, cfg: &Arc<RealityConfig>) -> Result<RealityAccept, Error> {
+async fn fallback(
+    tcp: TcpStream,
+    buf: Vec<u8>,
+    cfg: &Arc<RealityConfig>,
+) -> Result<RealityAccept, Error> {
     if buf.is_empty() {
         // Nothing was ever sent — a scanner or a dead connection,
         // not a client worth forwarding to the decoy.
@@ -575,11 +571,11 @@ async fn fallback(tcp: TcpStream, buf: Vec<u8>, cfg: &Arc<RealityConfig>) -> Res
         .map_err(|_| Error::Proxy("reality: dest connect timed out".into()))?
         .map_err(|e| Error::Proxy(format!("reality: cannot connect to dest {}: {e}", cfg.dest)))?;
     if cfg.xver == 1 {
-        if let Some(header) = proxy_protocol_v1(peer, local) {
+        if let Some(header) = crate::fallback::proxy_protocol_v1(peer, local) {
             dest.write_all(&header).await?;
         }
     } else if cfg.xver == 2 {
-        if let Some(header) = proxy_protocol_v2(peer, local) {
+        if let Some(header) = crate::fallback::proxy_protocol_v2(peer, local) {
             dest.write_all(&header).await?;
         }
     }
@@ -602,55 +598,6 @@ async fn resolve_dest(dest: &str) -> Result<SocketAddr, Error> {
     addrs
         .next()
         .ok_or_else(|| Error::Proxy(format!("reality: dest {dest} has no address")))
-}
-
-/// PROXY protocol v1 header: `PROXY TCP4 <src> <dst> <sport>
-/// <dport>\r\n` (TCP6 for IPv6).
-fn proxy_protocol_v1(peer: Option<SocketAddr>, local: Option<SocketAddr>) -> Option<Vec<u8>> {
-    let (peer, local) = (peer?, local?);
-    let (family, src, dst) = match (peer.ip(), local.ip()) {
-        (std::net::IpAddr::V4(s), std::net::IpAddr::V4(d)) => ("TCP4", s.to_string(), d.to_string()),
-        (std::net::IpAddr::V6(s), std::net::IpAddr::V6(d)) => ("TCP6", s.to_string(), d.to_string()),
-        _ => return None, // mixed families: cannot express in v1
-    };
-    Some(
-        format!(
-            "PROXY {family} {src} {dst} {} {}\r\n",
-            peer.port(),
-            local.port()
-        )
-        .into_bytes(),
-    )
-}
-
-/// PROXY protocol v2 header (binary): 12-byte signature, ver/cmd
-/// `0x21`, family/protocol byte, length, address block.
-fn proxy_protocol_v2(peer: Option<SocketAddr>, local: Option<SocketAddr>) -> Option<Vec<u8>> {
-    let (peer, local) = (peer?, local?);
-    const SIG: &[u8; 12] = b"\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A";
-    let mut out = Vec::with_capacity(28);
-    out.extend_from_slice(SIG);
-    out.push(0x21); // version 2, PROXY command
-    match (peer.ip(), local.ip()) {
-        (std::net::IpAddr::V4(s), std::net::IpAddr::V4(d)) => {
-            out.push(0x11); // AF_INET + STREAM
-            out.extend_from_slice(&12u16.to_be_bytes());
-            out.extend_from_slice(&s.octets());
-            out.extend_from_slice(&d.octets());
-            out.extend_from_slice(&peer.port().to_be_bytes());
-            out.extend_from_slice(&local.port().to_be_bytes());
-        }
-        (std::net::IpAddr::V6(s), std::net::IpAddr::V6(d)) => {
-            out.push(0x21); // AF_INET6 + STREAM
-            out.extend_from_slice(&36u16.to_be_bytes());
-            out.extend_from_slice(&s.octets());
-            out.extend_from_slice(&d.octets());
-            out.extend_from_slice(&peer.port().to_be_bytes());
-            out.extend_from_slice(&local.port().to_be_bytes());
-        }
-        _ => return None,
-    }
-    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -981,7 +928,10 @@ mod tests {
         let (msg, _) = extract_handshake(&record).unwrap().unwrap();
         let info = parse_client_hello_fields(&msg).unwrap();
         assert_eq!(info.sni.as_deref(), Some("example.com"));
-        assert_eq!(info.ephemeral_pubkey, *PublicKey::from(&ephemeral).as_bytes());
+        assert_eq!(
+            info.ephemeral_pubkey,
+            *PublicKey::from(&ephemeral).as_bytes()
+        );
         let auth_key = verify_client_hello(&info, &cfg).unwrap();
         assert_eq!(auth_key, expected_key);
     }
@@ -994,7 +944,8 @@ mod tests {
         let ephemeral = StaticSecret::from([0x42u8; 32]);
         // Client uses a different short id than the server expects.
         let short_id = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00];
-        let (record, _) = build_test_client_hello(&server_pub, &ephemeral, &short_id, "example.com");
+        let (record, _) =
+            build_test_client_hello(&server_pub, &ephemeral, &short_id, "example.com");
         let (msg, _) = extract_handshake(&record).unwrap().unwrap();
         let info = parse_client_hello_fields(&msg).unwrap();
         assert!(verify_client_hello(&info, &cfg).is_err());
@@ -1024,8 +975,7 @@ mod tests {
         let server_pub = PublicKey::from(&server_secret);
         let ephemeral = StaticSecret::from([0x42u8; 32]);
         let short_id = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
-        let (record, _) =
-            build_test_client_hello(&server_pub, &ephemeral, &short_id, "other.com");
+        let (record, _) = build_test_client_hello(&server_pub, &ephemeral, &short_id, "other.com");
         let (msg, _) = extract_handshake(&record).unwrap().unwrap();
         let info = parse_client_hello_fields(&msg).unwrap();
         assert!(verify_client_hello(&info, &cfg).is_err());
@@ -1036,8 +986,7 @@ mod tests {
         let server_secret = StaticSecret::from([0x11u8; 32]);
         let server_pub = PublicKey::from(&server_secret);
         let ephemeral = StaticSecret::from([0x42u8; 32]);
-        let (record, _) =
-            build_test_client_hello(&server_pub, &ephemeral, &[], "example.com");
+        let (record, _) = build_test_client_hello(&server_pub, &ephemeral, &[], "example.com");
         // The builder always offers TLS 1.3; downgrade the
         // supported_versions extension (type 0x002b, length 3, list
         // length 2, version 0x0304) to 0x0303.
@@ -1137,7 +1086,9 @@ mod tests {
             stream.read_to_end(&mut got).await.unwrap();
             got
         });
-        let mut client = TcpStream::connect(("127.0.0.1", inbound_port)).await.unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", inbound_port))
+            .await
+            .unwrap();
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
             .await

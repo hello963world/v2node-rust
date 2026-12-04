@@ -43,6 +43,13 @@ pub struct CommonNode {
     pub trusted_x_forwarded_for: Vec<String>,
     /// VLESS: "" or "mlkem768x25519plus".
     pub encryption: String,
+    /// xray `fallbacks` for TLS inbounds (SNI/ALPN/path → dest).
+    /// The Go v2node never configured this, so the panel does not
+    /// send it today; when present it is honoured (see
+    /// `fallback.rs`). Absent → `tls_settings.dest` is used as the
+    /// catch-all fallback dest for TLS nodes.
+    #[serde(default)]
+    pub fallbacks: Vec<crate::fallback::FallbackConfig>,
     pub encryption_settings: EncSettings,
     pub server_name: String,
     /// VLESS flow, e.g. "xtls-rprx-vision".
@@ -87,7 +94,9 @@ pub struct BaseConfig {
 /// `intervalToTime`, but without its nil panic: missing/invalid = 0.
 pub fn interval_to_secs(v: &serde_json::Value) -> u64 {
     match v {
-        serde_json::Value::Number(n) => n.as_u64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as u64),
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as u64),
         serde_json::Value::String(s) => s.parse::<u64>().unwrap_or(0),
         _ => 0,
     }
@@ -146,7 +155,10 @@ impl TlsSettings {
     }
 
     pub fn primary_server_name(&self) -> String {
-        self.effective_server_names().into_iter().next().unwrap_or_default()
+        self.effective_server_names()
+            .into_iter()
+            .next()
+            .unwrap_or_default()
     }
 
     pub fn effective_short_ids(&self) -> Vec<String> {
@@ -221,7 +233,6 @@ impl CertInfo {
         }
     }
 }
-
 
 /// Check a panel response body for the v2board-plus error envelope
 /// (`200 + {"status": "fail", "message": ...}`). The Go client
@@ -426,7 +437,6 @@ impl PanelClient {
         let common: CommonNode = serde_json::from_slice(&body)?;
         Ok(Some(self.to_node_info(common)))
     }
-
 }
 impl PanelApi for PanelClient {
     async fn get_node_info(&self) -> Result<Option<NodeInfo>, Error> {
@@ -445,7 +455,10 @@ impl PanelApi for PanelClient {
         self.report_user_traffic(traffic).await
     }
 
-    async fn report_node_online_users(&self, online: &HashMap<i64, Vec<String>>) -> Result<(), Error> {
+    async fn report_node_online_users(
+        &self,
+        online: &HashMap<i64, Vec<String>>,
+    ) -> Result<(), Error> {
         self.report_node_online_users(online).await
     }
 }
@@ -525,7 +538,10 @@ impl PanelClient {
         }
         let Ok(resp) = self
             .http
-            .get(format!("{}/api/v1/server/UniProxy/alivelist", self.api_host))
+            .get(format!(
+                "{}/api/v1/server/UniProxy/alivelist",
+                self.api_host
+            ))
             .query(&self.query())
             .send()
             .await
@@ -560,7 +576,10 @@ impl PanelClient {
     }
 
     /// POST /api/v1/server/UniProxy/alive — body `{uid: ["ip", ...]}`.
-    pub async fn report_node_online_users(&self, online: &HashMap<i64, Vec<String>>) -> Result<(), Error> {
+    pub async fn report_node_online_users(
+        &self,
+        online: &HashMap<i64, Vec<String>>,
+    ) -> Result<(), Error> {
         self.http
             .post(format!("{}/api/v1/server/UniProxy/alive", self.api_host))
             .query(&self.query())
@@ -579,10 +598,8 @@ pub fn compare_user_lists(
     old: &[UserInfo],
     new: &[UserInfo],
 ) -> (Vec<UserInfo>, Vec<UserInfo>, Vec<UserInfo>) {
-    let old_by_uuid: HashMap<&str, &UserInfo> =
-        old.iter().map(|u| (u.uuid.as_str(), u)).collect();
-    let new_by_uuid: HashMap<&str, &UserInfo> =
-        new.iter().map(|u| (u.uuid.as_str(), u)).collect();
+    let old_by_uuid: HashMap<&str, &UserInfo> = old.iter().map(|u| (u.uuid.as_str(), u)).collect();
+    let new_by_uuid: HashMap<&str, &UserInfo> = new.iter().map(|u| (u.uuid.as_str(), u)).collect();
     let mut added = Vec::new();
     let mut modified = Vec::new();
     for u in new {
@@ -618,19 +635,58 @@ mod tests {
     #[test]
     fn user_diff_detects_add_delete_modify() {
         let old = vec![
-            UserInfo { id: 1, uuid: "a".into(), speed_limit: 0, device_limit: 0 },
-            UserInfo { id: 2, uuid: "b".into(), speed_limit: 10, device_limit: 0 },
-            UserInfo { id: 3, uuid: "c".into(), speed_limit: 0, device_limit: 0 },
+            UserInfo {
+                id: 1,
+                uuid: "a".into(),
+                speed_limit: 0,
+                device_limit: 0,
+            },
+            UserInfo {
+                id: 2,
+                uuid: "b".into(),
+                speed_limit: 10,
+                device_limit: 0,
+            },
+            UserInfo {
+                id: 3,
+                uuid: "c".into(),
+                speed_limit: 0,
+                device_limit: 0,
+            },
         ];
         let new = vec![
-            UserInfo { id: 1, uuid: "a".into(), speed_limit: 0, device_limit: 0 },
-            UserInfo { id: 2, uuid: "b".into(), speed_limit: 20, device_limit: 0 },
-            UserInfo { id: 4, uuid: "d".into(), speed_limit: 0, device_limit: 0 },
+            UserInfo {
+                id: 1,
+                uuid: "a".into(),
+                speed_limit: 0,
+                device_limit: 0,
+            },
+            UserInfo {
+                id: 2,
+                uuid: "b".into(),
+                speed_limit: 20,
+                device_limit: 0,
+            },
+            UserInfo {
+                id: 4,
+                uuid: "d".into(),
+                speed_limit: 0,
+                device_limit: 0,
+            },
         ];
         let (added, deleted, modified) = compare_user_lists(&old, &new);
-        assert_eq!(added.iter().map(|u| u.uuid.as_str()).collect::<Vec<_>>(), vec!["d"]);
-        assert_eq!(deleted.iter().map(|u| u.uuid.as_str()).collect::<Vec<_>>(), vec!["c"]);
-        assert_eq!(modified.iter().map(|u| u.uuid.as_str()).collect::<Vec<_>>(), vec!["b"]);
+        assert_eq!(
+            added.iter().map(|u| u.uuid.as_str()).collect::<Vec<_>>(),
+            vec!["d"]
+        );
+        assert_eq!(
+            deleted.iter().map(|u| u.uuid.as_str()).collect::<Vec<_>>(),
+            vec!["c"]
+        );
+        assert_eq!(
+            modified.iter().map(|u| u.uuid.as_str()).collect::<Vec<_>>(),
+            vec!["b"]
+        );
     }
 
     #[test]

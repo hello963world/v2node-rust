@@ -41,11 +41,7 @@ impl TrafficCounter {
     }
 
     fn add(&self, key: &str, up: u64, down: u64) {
-        let s = self
-            .counters
-            .entry(key.to_string())
-            .or_default()
-            .clone();
+        let s = self.counters.entry(key.to_string()).or_default().clone();
         if up > 0 {
             s.up.fetch_add(up, Ordering::Relaxed);
         }
