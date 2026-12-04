@@ -1,0 +1,74 @@
+# Rust release (branch `rust-rewrite` only)
+#
+# Builds the Rust rewrite on a published release and uploads
+# Linux binaries. Asset names follow the Go workflow's friendly
+# filenames (`.github/build/friendly-filenames.json` in the Go
+# repo): `linux-amd64` -> `linux-64`, `linux-arm64` ->
+# `linux-arm64-v8a`, so the Rust assets are
+# `v2node-linux-64.zip` and `v2node-linux-arm64-v8a.zip`.
+#
+# NOTE: create the GitHub release from a tag on the `rust-rewrite`
+# branch (e.g. `git tag rust-v0.1.0`). The Go release workflow
+# (`release.yml`) is separate and must not run for Rust tags.
+#
+# The version string is injected at build time via the
+# `V2NODE_VERSION` env var (see `crates/v2node/src/lib.rs`:
+# `option_env!("V2NODE_VERSION")`).
+
+name: Rust Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.friendly }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            friendly: linux-64
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            friendly: linux-arm64-v8a
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binary
+        env:
+          V2NODE_VERSION: ${{ github.ref_name }}
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          set -euo pipefail
+          STAGE="v2node-${{ matrix.friendly }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/v2node" "$STAGE/v2node"
+          cp README.md "$STAGE/"
+          # LICENSE is not in this repo yet (see PHASE_OPS.md); add
+          # it to the package when it lands.
+          test -f LICENSE && cp LICENSE "$STAGE/" || true
+          # Friendly-filename asset, like the Go workflow:
+          # v2node-linux-64.zip / v2node-linux-arm64-v8a.zip
+          zip -r "v2node-${{ matrix.friendly }}.zip" "$STAGE"
+          sha256sum "v2node-${{ matrix.friendly }}.zip" > "v2node-${{ matrix.friendly }}.zip.sha256"
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            v2node-${{ matrix.friendly }}.zip
+            v2node-${{ matrix.friendly }}.zip.sha256

@@ -1,22 +1,138 @@
-# v2node-rust
-A v2board backend base on moddified xray-core.
-A V2Board node server based on a modified xray-core.
+# v2node-rust — Rust rewrite (branch `rust-rewrite`)
 
-**Note: This project must be used together with the [modified V2Board](https://github.com/wyx2685/v2board)**
+> **Work in progress — not production-ready.** The Go version on
+> `main` stays the working version until this Rust branch passes
+> interop tests against a real V2Board panel and real clients.
+> Do not replace `main` with this branch yet.
 
-## Software Installation
+A V2Board backend node server, rewritten in Rust for performance:
+tokio multi-thread runtime, lock-free token-bucket limiter, sharded
+traffic counters, `copy`-based relay with per-user accounting.
 
-### One-Click Installation
+## Status
 
+| Area | State |
+|---|---|
+| CLI (`server` / `version`), Go-compatible config | ✅ Done |
+| Panel client (V2 `/api/v2/server/config`, UniProxy user/push/alive/alivelist, ETag, msgpack/JSON) | ✅ Done |
+| Node sync, user diff, traffic + online reporting | ✅ Done |
+| Limiter (per-user speed + device limits) | ✅ Done |
+| Dispatcher / routing rules | ✅ Done |
+| VLESS + Trojan inbounds (TCP, plain) | ✅ Done |
+| TLS inbounds (VLESS/Trojan/VMess over rustls TLS 1.2/1.3, PEM cert/key) | ✅ Done |
+| VMess inbound (TCP, plain + TLS; AEAD only, AES-128-GCM / ChaCha20-Poly1305, 120 s auth window) | ✅ Done |
+| ACME certs (`dns`/`http` via Let's Encrypt, `instant-acme`) + self-signed (`self`, RSA-2048 via rcgen) + 24 h renewal check | ✅ Done |
+| Config-file watch + reload (`-w/--watch`, `notify`, 2 s debounce) | ✅ Done |
+| pprof endpoint (`PprofPort`, loopback only: `/debug/pprof/`, profile protobuf, flamegraph) | ✅ Done |
+| Benchmarks (`cargo bench`, criterion) + interop tests (mock panel + VLESS/VMess/Trojan clients) | ✅ Done — see [`BENCHMARKS.md`](BENCHMARKS.md) and [`PHASE_OPS.md`](PHASE_OPS.md) |
+| Shadowsocks (classic AEAD + AEAD-2022, TCP; UDP relay) | ✅ Done — see [`PHASE_SS.md`](PHASE_SS.md) |
+| Hysteria2 + TUIC (QUIC via quinn) | ✅ Done — see [`PHASE_QUIC.md`](PHASE_QUIC.md) |
+| AnyTLS (v1+v2 over TLS) | ✅ Done — see [`PHASE_QUIC.md`](PHASE_QUIC.md) |
+| UDP relay (VLESS project framing + Shadowsocks) | ✅ Done — see [`PHASE_SS.md`](PHASE_SS.md) |
+| Transports (WS / gRPC / XHTTP / HTTPUpgrade) | ✅ Done — see [`PHASE_TRANSPORT.md`](PHASE_TRANSPORT.md) |
+| REALITY inbounds + XTLS Vision | ✅ Done — see [`PHASE_TRANSPORT.md`](PHASE_TRANSPORT.md) |
+
+### Protocol table (what a panel node can serve today)
+
+| Protocol | Plain TCP | TLS | Notes |
+|---|---|---|---|
+| VLESS | ✅ | ✅ | TCP only; no UDP/Mux, no Vision; UDP relay uses project framing (first-datagram header) |
+| Trojan | ✅ | ✅ | CONNECT only; password = user UUID |
+| VMess | ✅ | ✅ | AEAD only; AES-128-GCM / ChaCha20-Poly1305; no legacy MD5/`alterId`, no UDP/Mux |
+| Shadowsocks | ✅ | — | Classic AEAD + AEAD-2022 (SIP022, EIH); UDP relay included |
+| Hysteria2 | — | ✅ (QUIC) | QUIC via quinn; BBR congestion; no Salamander obfs, no Brutal CC |
+| TUIC | — | ✅ (QUIC) | QUIC via quinn; Authenticate/Connect/Packet |
+| AnyTLS | — | ✅ | v1+v2 session protocol over TLS |
+| REALITY (`security == 2`) | — | ✅ | ClientHello inspection, short_id + X25519 auth, dest fallback; no ML-DSA-65 yet |
+| Transports (WS / gRPC / XHTTP / HTTPUpgrade) | ✅ | ✅ | Wrap VLESS/VMess/Trojan streams; gRPC needs ALPN `h2` |
+| Vision (`xtls-rprx-vision`) | — | ✅ | VLESS over TLS/REALITY, raw TCP only; flow agreement enforced |
+
+### Certificate modes (`tls_settings.cert_mode`)
+
+| Mode | Behaviour |
+|---|---|
+| `none` / `file` | No issuance; `file` expects operator-provided cert/key paths |
+| `remote` | Panel-provided `tls_cert`/`tls_key` written to `cert_file`/`key_file` |
+| `self` | RSA-2048 self-signed, CN = server name (or node tag), 30-year validity |
+| `http` | ACME HTTP-01 (Let's Encrypt, serves `/.well-known/acme-challenge/` on port 80) |
+| `dns` | ACME DNS-01 via Cloudflare (`CLOUDFLARE_DNS_API_TOKEN` / `CF_API_TOKEN` in `dns_env`) |
+| other | Logged as `unsupported certmode`; any other `provider` is an explicit error |
+
+ACME account credentials persist at
+`<dir(cert_file)>/user/user-node@v2board.com.json` (0600). Certs
+are renewed when they expire within 30 days (24 h check); a
+renewed cert is picked up on the next full reload, like Go.
+
+Full plan, research record and honest status:
+[`RUST_REWRITE_PLAN.md`](RUST_REWRITE_PLAN.md). Go audit:
+[`AUDIT.md`](AUDIT.md). Panel audit:
+[`V2BOARD_AUDIT.md`](V2BOARD_AUDIT.md). This phase's notes:
+[`PHASE_OPS.md`](PHASE_OPS.md).
+
+## Install
+
+### From a release (Linux x86_64 / aarch64)
+
+Download the asset for your architecture from the
+[releases page](https://github.com/hello963world/v2node-rust/releases)
+(`v2node-linux-64.zip` or `v2node-linux-arm64-v8a.zip`), unzip,
+and run it. The zip contains the `v2node` binary and this README.
+
+```sh
+unzip v2node-linux-64.zip
+cd v2node-linux-64
+./v2node version
+./v2node server --config /etc/v2node/config.json
 ```
-wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/install.sh && bash install.sh
+
+Rust releases are published from tags on the `rust-rewrite`
+branch only (e.g. `rust-v0.1.0`); the Go releases on `main` are
+unaffected.
+
+### From source
+
+Requires a Rust toolchain (1.95+; CI uses stable).
+
+```sh
+cargo build --release
+./target/release/v2node version
+./target/release/v2node server --config /etc/v2node/config.json
 ```
 
-## Build
-``` bash
-GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'github.com/hello963world/v2node-rust/cmd.version=$version' -s -w -buildid="
+Config format is identical to the Go version:
+
+```json
+{
+  "Log": {"Level": "warning", "Output": "", "Access": "none"},
+  "Nodes": [{"ApiHost": "https://example.com/", "NodeID": 1,
+             "ApiKey": "<key>", "Timeout": 15}],
+  "PprofPort": 0
+}
 ```
 
-## Stars Growth History
+`server` flags: `-c/--config` (default
+`/etc/v2node/config.json`), `-w/--watch` (default on: reload
+when the config file changes), `-v` for verbosity. `PprofPort`
+(non-zero) exposes the pprof endpoint on `127.0.0.1:<port>`
+only.
 
-[![Stargazers over time](https://starchart.cc/hello963world/v2node-rust.svg?variant=adaptive)](https://starchart.cc/hello963world/v2node-rust)
+## Develop
+
+```sh
+cargo test            # unit + integration tests (mock panel, no real panel)
+cargo test --lib      # unit tests only
+cargo clippy --all-targets
+cargo fmt --check
+cargo bench           # criterion benchmarks (relay / VMess KDF / routing)
+```
+
+## Design notes
+
+- Pure Rust core: no xray-core, no Go sidecar.
+- `PanelApi` trait + `InboundHandler` trait with enum (static)
+  dispatch; `PanelClientBuilder` for construction.
+- Lock-free token bucket (atomic refill) and `DashMap` traffic
+  counters; boxed 16 KiB relay buffers; allocation-free Trojan
+  password check and dispatcher domain matching.
+- Release profile: `opt-level = 3`, LTO, `codegen-units = 1`,
+  `strip = true`.
