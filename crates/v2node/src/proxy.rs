@@ -335,14 +335,9 @@ where
         if n == 0 {
             break;
         }
-        if let Some(b) = &bucket {
-            // Blocking throttle (Go's ratelimit Bucket.Wait): sleep
-            // exactly until the bucket holds this chunk.
-            while !b.try_consume(n as u64) {
-                let wait = b.wait_ms(n as u64).max(1);
-                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-            }
-        }
+        // Blocking throttle (Go's ratelimit Bucket.Wait); see
+        // `limiter::wait_for_tokens`.
+        crate::limiter::wait_for_tokens(&bucket, n as u64).await;
         writer.write_all(&buf[..n]).await?;
         total += n as u64;
     }

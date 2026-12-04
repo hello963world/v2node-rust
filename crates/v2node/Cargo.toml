@@ -34,6 +34,7 @@ h3.workspace = true
 http.workspace = true
 instant-acme.workspace = true
 md-5.workspace = true
+ml-dsa.workspace = true
 notify.workspace = true
 pprof.workspace = true
 pkcs8.workspace = true

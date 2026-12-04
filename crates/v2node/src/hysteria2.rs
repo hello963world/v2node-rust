@@ -23,9 +23,19 @@
 //!   reassembled once all fragments arrive.
 //! * Congestion control: the client advertises its Rx rate; the server
 //!   may answer with its own Rx rate or `"auto"`. Hysteria's "Brutal"
-//!   controller does not exist in quinn — this server always runs BBR
-//!   and answers `"auto"` unless the panel configured a down rate, in
-//!   which case it advertises that rate (the client paces itself to it).
+//!   controller does not exist in quinn, and quinn's
+//!   `ControllerFactory::build` receives no per-connection identity,
+//!   so a Brutal rate taken from the client's `Hysteria-CC-RX` (known
+//!   only after the auth exchange) cannot be fed to a per-connection
+//!   controller — this server always runs BBR. Interop consequence:
+//!   the client→server direction still uses Brutal (the client paces
+//!   itself to the rate we advertise), but the server→client
+//!   direction stays BBR even when the client advertises a download
+//!   rate and the panel sets `up_mbps`; Go would run Brutal there
+//!   and hold the rate under packet loss, while BBR backs off. A
+//!   custom quinn controller would need a rate slot plumbed from
+//!   auth plus validation against quic-go's Brutal (incl. its loss
+//!   compensation); not attempted — see `RUST_REWRITE_PLAN.md` §5.
 //! * "Salamander" obfuscation wraps QUIC packets below the QUIC layer
 //!   and cannot be implemented on quinn's public API — a node with
 //!   `obfs` configured is refused at startup (see `node.rs`).

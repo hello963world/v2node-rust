@@ -5,8 +5,8 @@
 //! read/write chunk without locking the hot path.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Monotonic clock origin for lock-free timestamping.
 static START: OnceLock<Instant> = OnceLock::new();
@@ -134,6 +134,40 @@ mod tests {
     fn mbps_conversion() {
         // 10 Mbps = 10_000_000 bits/s / 8 = 1_250_000 bytes/s.
         assert_eq!(mbps_to_bytes_per_sec(10), 1_250_000);
+    }
+
+    /// The blocking throttle sleeps roughly until the bucket refills:
+    /// a 1000 B/s bucket holding 0 tokens needs ~500 ms for 500 B.
+    #[tokio::test]
+    async fn wait_for_tokens_blocks_until_refill() {
+        let bucket = Arc::new(TokenBucket::new(1000, 1000));
+        assert!(bucket.try_consume(1000)); // drain it
+        let start = Instant::now();
+        wait_for_tokens(&Some(Arc::clone(&bucket)), 500).await;
+        assert!(start.elapsed() >= Duration::from_millis(450));
+    }
+
+    #[tokio::test]
+    async fn wait_for_tokens_is_noop_when_unlimited() {
+        let start = Instant::now();
+        wait_for_tokens(&None, u64::MAX).await;
+        assert!(start.elapsed() < Duration::from_millis(50));
+    }
+}
+
+/// Block until `n` tokens are available in `bucket` (Go's
+/// `ratelimit.Bucket.Wait` semantics: sleep exactly until the bucket
+/// holds this chunk, instead of polling on a fixed tick). No-op when
+/// `bucket` is `None` (unlimited). Shared by the TCP relay
+/// (`proxy::copy_counted`) and the UDP relay (`udp::UdpSession`) so
+/// both directions of every protocol throttle on the same per-user
+/// bucket, like Go's dispatcher.
+pub async fn wait_for_tokens(bucket: &Option<Arc<TokenBucket>>, n: u64) {
+    if let Some(b) = bucket {
+        while !b.try_consume(n) {
+            let wait = b.wait_ms(n).max(1);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
     }
 }
 

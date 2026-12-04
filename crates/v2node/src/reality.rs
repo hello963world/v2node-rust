@@ -54,8 +54,9 @@
 //!   (which needs a patched TLS stack; the `xtls/reality` library
 //!   is a fork of Go's `crypto/tls`) is NOT required. REALITY is
 //!   therefore fully implementable with stock rustls 0.23 —
-//!   **except ML-DSA-65**, which is not implemented here: a client
-//!   with `mldsa65_verify` configured will fail the handshake.
+//!   **including ML-DSA-65** (see `mldsa.rs`: the resolver predicts
+//!   the ServerHello rustls will emit, signs the prediction, and a
+//!   custom provider makes rustls emit exactly that prediction).
 //!   That is documented, not silently faked.
 //! * Fallback: on ANY verification failure, connect to `dest`
 //!   (host:port, default port 443), replay ALL buffered bytes
@@ -64,9 +65,11 @@
 //!
 //! ## What is NOT implemented (honest list)
 //!
-//! * ML-DSA-65 (`mldsa65_seed` is accepted in config and warned
-//!   about, then ignored). Clients that verify it will fail.
 //! * ServerHello-random auth tag (not needed — see above).
+//! * HelloRetryRequest with ML-DSA-65 (see `mldsa.rs`: the
+//!   signature is bound to the first ClientHello, so a client that
+//!   offered only X25519MLKEM768 fails the handshake instead of
+//!   retrying — no real REALITY client does this).
 //! * Timestamp window (`MaxTimeDiff`): xray's default is 0 (no
 //!   check), and the panel does not expose the setting, so no
 //!   timestamp check is done. A replayed ClientHello from the
@@ -121,6 +124,11 @@ pub struct RealityConfig {
     reject_unknown_sni: bool,
     /// Offer ALPN `h2` (only when the transport is gRPC).
     alpn_h2: bool,
+    /// ML-DSA-65 signing key for the REALITY certificate extension.
+    /// `None` = the panel did not configure `mldsa65_seed`; the
+    /// cert then carries no ML-DSA extension (clients without
+    /// `mldsa65_verify` ignore it anyway).
+    mldsa_key: Option<Arc<crate::mldsa::Mldsa65Key>>,
 }
 
 impl RealityConfig {
@@ -160,10 +168,14 @@ impl RealityConfig {
         } else {
             return Err(Error::Config("reality: no dest configured".into()));
         };
+        let mut mldsa_key = None;
         if !s.mldsa65_seed.is_empty() {
-            tracing::warn!(
-                "reality: mldsa65_seed is set but ML-DSA-65 is not implemented; clients requiring mldsa65 verification will fail"
-            );
+            // A bad seed is a hard config error, like a bad X25519
+            // key: silently ignoring it would make ML-DSA clients
+            // fail the handshake with no explanation.
+            mldsa_key = Some(Arc::new(crate::mldsa::Mldsa65Key::from_seed_base64(
+                &s.mldsa65_seed,
+            )?));
         }
         Ok(Self {
             private_key: StaticSecret::from(key_bytes),
@@ -173,6 +185,7 @@ impl RealityConfig {
             xver: s.xver,
             reject_unknown_sni: s.reject_unknown_sni(),
             alpn_h2,
+            mldsa_key,
         })
     }
 }
@@ -215,14 +228,28 @@ pub async fn accept(tcp: TcpStream, cfg: &Arc<RealityConfig>) -> Result<RealityA
     };
     // Verified: build the ephemeral Ed25519 cert for this
     // connection and run the TLS handshake, replaying the buffered
-    // ClientHello into rustls.
+    // ClientHello into rustls. With an ML-DSA key configured, the
+    // per-connection resolver in `mldsa.rs` signs the predicted
+    // ServerHello; otherwise the stock single-cert path is used.
     let sni = info.sni.clone().unwrap_or_else(|| "localhost".to_string());
-    let server_config = match server_config_for(&auth_key, &sni, cfg.alpn_h2) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::debug!(error = %e, "reality: ephemeral cert failed; falling back");
-            return fallback(tcp, buf, cfg).await;
+    let server_config = match &cfg.mldsa_key {
+        Some(key) => {
+            match crate::mldsa::build_mldsa_server_config(&auth_key, &info, &sni, key, cfg.alpn_h2)
+            {
+                Ok((config, _resolver)) => config,
+                Err(e) => {
+                    tracing::debug!(error = %e, "reality: ML-DSA server config failed; falling back");
+                    return fallback(tcp, buf, cfg).await;
+                }
+            }
         }
+        None => match server_config_for(&auth_key, &sni, cfg.alpn_h2) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(error = %e, "reality: ephemeral cert failed; falling back");
+                return fallback(tcp, buf, cfg).await;
+            }
+        },
     };
     let acceptor = TlsAcceptor::from(server_config);
     let prefixed = PrefixedStream::new(buf, tcp);
@@ -634,7 +661,7 @@ fn build_reality_cert(
     let pubkey = signing_key.verifying_key().to_bytes();
     let key = hmac::Key::new(hmac::HMAC_SHA512, auth_key);
     let signature = hmac::sign(&key, &pubkey);
-    let der = der_reality_cert(&pubkey, signature.as_ref(), sni);
+    let der = der_reality_cert(&pubkey, signature.as_ref(), sni, None);
     let pkcs8 = signing_key
         .to_pkcs8_der()
         .map_err(|e| Error::Proxy(format!("reality: pkcs8 encode failed: {e}")))?;
@@ -651,11 +678,21 @@ fn build_reality_cert(
 /// REALITY client does not check them either), SPKI, and
 /// basicConstraints (CA:false, critical) + subjectAltName
 /// (DNS:SNI). The outer signature value is the REALITY HMAC.
-fn der_reality_cert(pubkey: &[u8; 32], signature: &[u8], sni: &str) -> Vec<u8> {
+/// When `mldsa_sig` is present, the 3309-byte ML-DSA-65 signature
+/// is added as the **first** extension (OID `0.0`, the placeholder
+/// xray uses — the client reads `Extensions[0].Value` regardless
+/// of OID), as the value of an OCTET STRING.
+pub(crate) fn der_reality_cert(
+    pubkey: &[u8; 32],
+    signature: &[u8],
+    sni: &str,
+    mldsa_sig: Option<&[u8]>,
+) -> Vec<u8> {
     const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70]; // 1.3.101.112
     const OID_CN: &[u8] = &[0x55, 0x04, 0x03]; // 2.5.4.3
     const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13]; // 2.5.29.19
     const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11]; // 2.5.29.17
+    const OID_MLDSA65: &[u8] = &[0x00]; // 0.0 (xray placeholder)
 
     let sig_alg = der_seq(&der_oid(OID_ED25519));
     // Name: RDNSequence { SET { SEQUENCE { OID CN, UTF8String } } }.
@@ -688,6 +725,14 @@ fn der_reality_cert(pubkey: &[u8; 32], signature: &[u8], sni: &str) -> Vec<u8> {
     san.extend_from_slice(&der_oid(OID_SAN));
     san.extend_from_slice(&der_tlv(0x04, &der_seq(&der_tlv(0x82, sni.as_bytes()))));
     let mut exts = Vec::new();
+    // The ML-DSA signature MUST be the first extension: the xray
+    // client reads `Extensions[0].Value`.
+    if let Some(sig) = mldsa_sig {
+        let mut mldsa = Vec::new();
+        mldsa.extend_from_slice(&der_oid(OID_MLDSA65));
+        mldsa.extend_from_slice(&der_tlv(0x04, sig));
+        exts.extend_from_slice(&der_seq(&mldsa));
+    }
     exts.extend_from_slice(&der_seq(&bc));
     exts.extend_from_slice(&der_seq(&san));
     let extensions = der_tlv(0xa3, &der_seq(&exts));
@@ -886,6 +931,29 @@ mod tests {
         exts.extend_from_slice(&0x0033u16.to_be_bytes());
         exts.extend_from_slice(&(ks.len() as u16).to_be_bytes());
         exts.extend_from_slice(&ks);
+        // signature_algorithms (0x000d): rustls requires it for
+        // TLS 1.3, and real (uTLS) clients always send it.
+        let mut sa = Vec::new();
+        let schemes: [u16; 3] = [0x0807, 0x0804, 0x0403]; // ed25519, rsa_pss_rsae_sha256, ecdsa_secp256r1_sha256
+        sa.extend_from_slice(&6u16.to_be_bytes());
+        for s in schemes {
+            sa.extend_from_slice(&s.to_be_bytes());
+        }
+        exts.extend_from_slice(&0x000du16.to_be_bytes());
+        exts.extend_from_slice(&(sa.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sa);
+        // supported_groups (0x000a): X25519 + X25519MLKEM768, as
+        // a Chrome-fingerprint client offers them. rustls picks
+        // X25519 (its ring provider has no hybrid group).
+        let mut sg = Vec::new();
+        let groups: [u16; 2] = [0x001d, 0x11eb];
+        sg.extend_from_slice(&4u16.to_be_bytes());
+        for g in groups {
+            sg.extend_from_slice(&g.to_be_bytes());
+        }
+        exts.extend_from_slice(&0x000au16.to_be_bytes());
+        exts.extend_from_slice(&(sg.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sg);
         body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         body.extend_from_slice(&exts);
 
@@ -1101,5 +1169,289 @@ mod tests {
         assert!(matches!(result, RealityAccept::Fallback));
         let got = dest_task.await.unwrap();
         assert_eq!(got, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    }
+
+    /// ML-DSA-65 end-to-end (the xray client check, mirrored
+    /// exactly): drive a `rustls::ServerConnection` with a
+    /// REALITY-authenticated ClientHello, capture the ServerHello
+    /// rustls actually emits, and verify the ML-DSA-65 signature
+    /// from the certificate's first extension over
+    /// `HMAC(auth_key, ed_pub || ClientHello.Raw || ServerHello.Raw)`
+    /// with the verifying key — the same computation xray-core's
+    /// `VerifyPeerCertificate` performs. If the resolver's
+    /// ServerHello prediction differed from the real bytes by even
+    /// one byte, this verification fails.
+    #[test]
+    fn mldsa_server_emits_verifiable_signature() {
+        let cfg = test_config("aabbccdd11223344", "example.com");
+        let server_secret = StaticSecret::from([0x11u8; 32]);
+        let server_pub = PublicKey::from(&server_secret);
+        // Distinct client ephemeral from
+        // `mldsa_handshake_completes_with_rustls_client` ([0x43; 32]):
+        // both tests share the global ML-DSA slot registry keyed by
+        // the client ephemeral public key (see the NOTE there).
+        let ephemeral = StaticSecret::from([0x42u8; 32]);
+        let short_id = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
+        let (record, _) =
+            build_test_client_hello(&server_pub, &ephemeral, &short_id, "example.com");
+        let (msg, _) = extract_handshake(&record).unwrap().unwrap();
+        let info = parse_client_hello_fields(&msg).unwrap();
+        let auth_key = verify_client_hello(&info, &cfg).unwrap();
+
+        let seed = [0x42u8; 32];
+        let mldsa_key = Arc::new(crate::mldsa::Mldsa65Key::from_seed(&seed));
+        let (server_config, resolver) = crate::mldsa::build_mldsa_server_config(
+            &auth_key,
+            &info,
+            "example.com",
+            &mldsa_key,
+            false,
+        )
+        .unwrap();
+        // Drive the server side with the raw ClientHello record.
+        let mut server = rustls::ServerConnection::new(server_config).unwrap();
+        let mut input = &record[..];
+        server.read_tls(&mut input).unwrap();
+        server.process_new_packets().unwrap();
+        let mut flight = Vec::new();
+        server.write_tls(&mut flight).unwrap();
+        // First record: ServerHello (plaintext).
+        assert_eq!(flight[0], 0x16, "first flight record must be a handshake");
+        let sh_len = u16::from_be_bytes([flight[3], flight[4]]) as usize;
+        let sh_raw = &flight[5..5 + sh_len];
+        assert_eq!(
+            sh_raw[0], 0x02,
+            "first handshake message must be ServerHello"
+        );
+        assert_eq!(sh_raw.len(), 122, "predicted ServerHello is 122 bytes");
+        // The ServerHello echoes the client's session id and picks
+        // the first offered suite (0x1301).
+        assert_eq!(&sh_raw[39..71], &info.session_id);
+        assert_eq!(&sh_raw[71..73], &[0x13, 0x01]);
+        // The prediction function reproduces these exact bytes
+        // from the fields inside them (encoding check).
+        let mut server_random = [0u8; 32];
+        server_random.copy_from_slice(&sh_raw[6..38]);
+        let mut key_share_pub = [0u8; 32];
+        key_share_pub.copy_from_slice(&sh_raw[84..116]);
+        let predicted = crate::mldsa::predict_server_hello(
+            &server_random,
+            &info.session_id,
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+            &key_share_pub,
+        );
+        assert_eq!(predicted, sh_raw);
+        // There is more flight after the ServerHello (encrypted
+        // extensions / certificate / finished): the handshake got
+        // past the key exchange, so the slotted X25519 key worked.
+        assert!(flight.len() > 5 + sh_len);
+
+        // The issued certificate, parsed like the client parses it.
+        let der = resolver.last_issued_cert().expect("resolver issued a cert");
+        let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+        let ed_pub = &cert.subject_pki.subject_public_key.data;
+        assert_eq!(ed_pub.len(), 32);
+        let mut ed_pubkey = [0u8; 32];
+        ed_pubkey.copy_from_slice(ed_pub.as_ref());
+        // The cert's outer signature is HMAC(auth_key, ed_pub).
+        let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA512, &auth_key);
+        assert_eq!(
+            cert.signature_value.data.as_ref(),
+            ring::hmac::sign(&hmac_key, &ed_pubkey).as_ref()
+        );
+        // The first extension holds the ML-DSA-65 signature.
+        let exts = cert.tbs_certificate.extensions();
+        assert!(!exts.is_empty(), "ML-DSA cert must carry extensions");
+        // The extension's wire encoding: OID 0.0 (`06 01 00`,
+        // xray's placeholder) followed by an OCTET STRING holding
+        // the 3309-byte signature (`04 82 0c ed` = long-form
+        // length 3309). (x509-parser renders this OID as "0", so
+        // the raw bytes are asserted instead of the display form.)
+        let mldsa_ext_header: [u8; 7] = [0x06, 0x01, 0x00, 0x04, 0x82, 0x0c, 0xed];
+        assert!(
+            der.windows(mldsa_ext_header.len())
+                .any(|w| w == mldsa_ext_header),
+            "ML-DSA extension (OID 0.0, 3309-byte value) must be present in the cert DER"
+        );
+        let mldsa_sig = exts[0].value;
+        assert_eq!(mldsa_sig.len(), crate::mldsa::MLDSA65_SIGNATURE_LEN);
+        // The exact xray client check.
+        let digest = crate::mldsa::mldsa_hmac(&auth_key, &ed_pubkey, &msg, sh_raw);
+        assert!(
+            crate::mldsa::Mldsa65Key::verify(&mldsa_key.verifying_key_bytes(), &digest, mldsa_sig),
+            "ML-DSA-65 signature must verify over the real transcript"
+        );
+    }
+
+    /// Accept-anything verifier (test only): the REALITY cert is
+    /// self-signed with a fake HMAC outer signature, so a stock
+    /// verifier would reject it — the test cares about the TLS
+    /// handshake mechanics (custom provider, slotted kx, slot
+    /// random), not the cert chain.
+    #[derive(Debug)]
+    struct AcceptAnyCert;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![rustls::SignatureScheme::ED25519]
+        }
+    }
+
+    /// Plain REALITY (no ML-DSA key) end-to-end: the stock rustls
+    /// server config built by `server_config_for` completes a TLS
+    /// 1.3 handshake with a stock rustls client and carries
+    /// application data. This is the default REALITY path — the
+    /// ML-DSA variant is covered by
+    /// `mldsa_handshake_completes_with_rustls_client`.
+    #[tokio::test]
+    async fn reality_handshake_completes_with_rustls_client() {
+        let server_config = server_config_for(&[0x42u8; 32], "example.com", false).unwrap();
+        let (client_side, server_side) = tokio::io::duplex(1 << 16);
+        let acceptor = TlsAcceptor::from(server_config);
+        let server_task = tokio::spawn(async move {
+            let mut tls = acceptor.accept(server_side).await.unwrap();
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            tls.write_all(b"pong").await.unwrap();
+            tls.flush().await.unwrap();
+        });
+        let client_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let server_name = rustls::pki_types::ServerName::try_from("example.com").unwrap();
+        let mut client = connector.connect(server_name, client_side).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        client.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        server_task.await.unwrap();
+    }
+
+    /// The ML-DSA server config completes a real TLS 1.3 handshake
+    /// with a stock rustls client and exchanges application data —
+    /// proving the custom provider (slotted X25519, slot random,
+    /// no tickets/resumption) interoperates, not just that the
+    /// signature math is right.
+    ///
+    /// NOTE: the synthetic ClientHello here uses a *different*
+    /// client ephemeral (`[0x43; 32]`) from
+    /// `mldsa_server_emits_verifiable_signature` (`[0x42; 32]`).
+    /// Both tests register their ephemeral secret in the global
+    /// `MLDSA_EPHEMERAL_KEYS` map keyed by the client's ephemeral
+    /// public key; identical ephemerals would collide (one
+    /// registration overwriting the other) and the tests would
+    /// fail intermittently when run in parallel.
+    #[tokio::test]
+    async fn mldsa_handshake_completes_with_rustls_client() {
+        let cfg = test_config("aabbccdd11223344", "example.com");
+        let server_secret = StaticSecret::from([0x11u8; 32]);
+        let server_pub = PublicKey::from(&server_secret);
+        let ephemeral = StaticSecret::from([0x43u8; 32]);
+        let short_id = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
+        let (record, _) =
+            build_test_client_hello(&server_pub, &ephemeral, &short_id, "example.com");
+        let (msg, _) = extract_handshake(&record).unwrap().unwrap();
+        let info = parse_client_hello_fields(&msg).unwrap();
+        let auth_key = verify_client_hello(&info, &cfg).unwrap();
+        // The resolver signs over this (synthetic) ClientHello; the
+        // rustls client sends its own, so the ML-DSA signature is
+        // not meaningful in this test — the point is the handshake
+        // mechanics. The signature's validity over the real
+        // transcript is covered by
+        // `mldsa_server_emits_verifiable_signature`.
+        let mldsa_key = Arc::new(crate::mldsa::Mldsa65Key::from_seed(&[0x42u8; 32]));
+        let (server_config, _resolver) = crate::mldsa::build_mldsa_server_config(
+            &auth_key,
+            &info,
+            "example.com",
+            &mldsa_key,
+            false,
+        )
+        .unwrap();
+
+        let (client_side, server_side) = tokio::io::duplex(1 << 16);
+        let acceptor = TlsAcceptor::from(server_config);
+        let server_task = tokio::spawn(async move {
+            let mut tls = acceptor.accept(server_side).await.unwrap();
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            tls.write_all(b"pong").await.unwrap();
+            tls.flush().await.unwrap();
+        });
+        let client_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let server_name = rustls::pki_types::ServerName::try_from("example.com").unwrap();
+        let mut client = connector.connect(server_name, client_side).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        client.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn config_rejects_bad_mldsa_seed() {
+        let mut settings = TlsSettings {
+            server_name: "example.com".to_string(),
+            server_names: Vec::new(),
+            dest: "example.com:443".to_string(),
+            server_port: String::new(),
+            short_id: String::new(),
+            short_ids: Vec::new(),
+            private_key: base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]),
+            mldsa65_seed: "!!!not-base64!!!".to_string(),
+            xver: 0,
+            cert_mode: String::new(),
+            cert_file: String::new(),
+            key_file: String::new(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            provider: String::new(),
+            dns_env: String::new(),
+            reject_unknown_sni: String::new(),
+        };
+        assert!(RealityConfig::from_settings(&settings, false).is_err());
+        settings.mldsa65_seed = base64::engine::general_purpose::STANDARD.encode([0u8; 16]);
+        assert!(RealityConfig::from_settings(&settings, false).is_err()); // 16 bytes, not 32
+        settings.mldsa65_seed = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+        assert!(RealityConfig::from_settings(&settings, false).is_ok());
     }
 }

@@ -15,6 +15,7 @@ pub mod fallback;
 pub mod hysteria2;
 pub mod limiter;
 pub mod logging;
+pub mod mldsa;
 pub mod node;
 pub mod panel;
 pub mod pprof;

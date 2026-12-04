@@ -40,6 +40,17 @@ fn node_config(api_host: &str) -> NodeConfig {
     }
 }
 
+/// Mock-panel node config with extra top-level fields merged in
+/// (e.g. `cipher` for Shadowsocks, `network_settings` for WS).
+fn node_config_with(protocol: &str, inbound_port: u16, extra: serde_json::Value) -> String {
+    let mut v: serde_json::Value =
+        serde_json::from_str(&MockPanel::node_config_json(protocol, inbound_port)).unwrap();
+    if let (Some(obj), serde_json::Value::Object(extra)) = (v.as_object_mut(), extra) {
+        obj.extend(extra);
+    }
+    v.to_string()
+}
+
 fn uuid_bytes() -> [u8; 16] {
     *uuid::Uuid::parse_str(TEST_UUID).unwrap().as_bytes()
 }
@@ -78,9 +89,15 @@ async fn vless_echo(inbound_port: u16, echo_port: u16, payload: &[u8]) -> Vec<u8
     out
 }
 
-/// VMess client (AEAD, chunk-stream, AES-128-GCM): header +
-/// one chunk to the echo server; returns the echoed chunk.
-async fn vmess_echo(inbound_port: u16, echo_port: u16, payload: &[u8]) -> Vec<u8> {
+/// VMess client (AEAD, chunk-stream): header + one chunk to the
+/// echo server; returns the echoed chunk. `security` selects the
+/// AEAD cipher (AES-128-GCM or ChaCha20-Poly1305).
+async fn vmess_echo(
+    inbound_port: u16,
+    echo_port: u16,
+    payload: &[u8],
+    security: vmess::VmessSecurity,
+) -> Vec<u8> {
     let uuid = uuid_bytes();
     let ck = vmess::cmd_key(&uuid);
     let auth_id = vmess::create_auth_id(&ck, now_secs(), [1, 2, 3, 4]);
@@ -91,7 +108,7 @@ async fn vmess_echo(inbound_port: u16, echo_port: u16, payload: &[u8]) -> Vec<u8
         &body_key,
         0,    // response header
         0x01, // OPT_CHUNK_STREAM
-        vmess::VmessSecurity::Aes128Gcm,
+        security,
         1, // CMD_TCP
         echo_port,
         &Address::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
@@ -112,27 +129,13 @@ async fn vmess_echo(inbound_port: u16, echo_port: u16, payload: &[u8]) -> Vec<u8
     // Client -> server chunks use (body_key, body_iv, len key
     // source = body_key); server -> client chunks use the
     // response body key/IV (see vmess_relay).
-    let mut writer = vmess::ChunkWriter::new(
-        &mut wr,
-        vmess::VmessSecurity::Aes128Gcm,
-        &body_key,
-        &body_iv,
-        &body_key,
-        0x01,
-    )
-    .unwrap();
+    let mut writer =
+        vmess::ChunkWriter::new(&mut wr, security, &body_key, &body_iv, &body_key, 0x01).unwrap();
     writer.write_chunk(payload).await.unwrap();
     writer.flush().await.unwrap();
     let (resp_key, resp_iv) = vmess::response_body_key_iv(&body_key, &body_iv);
-    let mut reader = vmess::ChunkReader::new(
-        &mut rd,
-        vmess::VmessSecurity::Aes128Gcm,
-        &resp_key,
-        &resp_iv,
-        &body_key,
-        0x01,
-    )
-    .unwrap();
+    let mut reader =
+        vmess::ChunkReader::new(&mut rd, security, &resp_key, &resp_iv, &body_key, 0x01).unwrap();
     let chunk = reader.next_chunk().await.unwrap().expect("echo chunk");
     assert_eq!(chunk, payload);
     chunk
@@ -325,7 +328,13 @@ async fn vmess_and_trojan_echo_through_node() {
     let trojan_handle = start_node(&trojan_panel).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
 
-    let echoed = vmess_echo(inbound_port, echo_port, b"hello-vmess").await;
+    let echoed = vmess_echo(
+        inbound_port,
+        echo_port,
+        b"hello-vmess",
+        vmess::VmessSecurity::Aes128Gcm,
+    )
+    .await;
     assert_eq!(echoed, b"hello-vmess");
     let echoed = trojan_echo(trojan_port, echo_port, b"hello-trojan").await;
     assert_eq!(echoed, b"hello-trojan");
@@ -461,4 +470,169 @@ async fn tls_node_self_signed_vless() {
 
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// VMess ChaCha20-Poly1305 through the node (the AES-128-GCM path is
+// covered by `vmess_and_trojan_echo_through_node` above)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn vmess_chacha20_echo_through_node() {
+    let echo_port = start_echo_server().await;
+    let inbound_port = free_port().await;
+    let panel = MockPanel::start(
+        MockPanel::node_config_json("vmess", inbound_port),
+        test_users(),
+    )
+    .await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let echoed = vmess_echo(
+        inbound_port,
+        echo_port,
+        b"hello-vmess-chacha",
+        vmess::VmessSecurity::ChaCha20Poly1305,
+    )
+    .await;
+    assert_eq!(echoed, b"hello-vmess-chacha");
+
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Shadowsocks (classic AEAD, aes-128-gcm) through the node
+// ---------------------------------------------------------------------------
+
+/// Classic Shadowsocks AEAD client (salt + `[len][payload]` chunks),
+/// built on the same `shadowsocks-crypto` v1 API the server uses —
+/// so this test covers the panel→node wiring and the framing, not
+/// an independent crypto implementation (see the plan's caveat).
+async fn ss_classic_echo(inbound_port: u16, echo_port: u16, payload: &[u8]) -> Vec<u8> {
+    use shadowsocks_crypto::{v1 as ss_v1, CipherKind};
+    use v2node::shadowsocks::{encode_ss_address, TAG_LEN};
+    let kind = CipherKind::AES_128_GCM;
+    let mut key = vec![0u8; kind.key_len()];
+    ss_v1::openssl_bytes_to_key(TEST_UUID.as_bytes(), &mut key);
+    let salt = [42u8; 16];
+    let mut enc = ss_v1::Cipher::new(kind, &key, &salt);
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    stream.write_all(&salt).await.unwrap();
+    // First chunk plaintext: SS address + payload.
+    let mut first = Vec::new();
+    encode_ss_address(
+        &Address::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+        echo_port,
+        &mut first,
+    );
+    first.extend_from_slice(payload);
+    // Length chunk, then payload chunk.
+    let mut len_buf = vec![0u8; 2 + TAG_LEN];
+    len_buf[..2].copy_from_slice(&(first.len() as u16).to_be_bytes());
+    enc.encrypt_packet(&mut len_buf);
+    stream.write_all(&len_buf).await.unwrap();
+    let mut chunk = first.clone();
+    chunk.resize(first.len() + TAG_LEN, 0);
+    enc.encrypt_packet(&mut chunk);
+    stream.write_all(&chunk).await.unwrap();
+    // Response: the server's own salt, then length + payload chunks.
+    let mut resp_salt = vec![0u8; 16];
+    stream.read_exact(&mut resp_salt).await.unwrap();
+    let mut dec = ss_v1::Cipher::new(kind, &key, &resp_salt);
+    let mut len_chunk = vec![0u8; 2 + TAG_LEN];
+    stream.read_exact(&mut len_chunk).await.unwrap();
+    assert!(dec.decrypt_packet(&mut len_chunk));
+    let len = u16::from_be_bytes([len_chunk[0], len_chunk[1]]) as usize;
+    assert_eq!(len, payload.len());
+    let mut out = vec![0u8; len + TAG_LEN];
+    stream.read_exact(&mut out).await.unwrap();
+    assert!(dec.decrypt_packet(&mut out));
+    out.truncate(len);
+    out
+}
+
+#[tokio::test]
+async fn shadowsocks_echo_through_node() {
+    let echo_port = start_echo_server().await;
+    let inbound_port = free_port().await;
+    // Classic AEAD needs a cipher and an (empty) server key.
+    let config = node_config_with(
+        "shadowsocks",
+        inbound_port,
+        serde_json::json!({"cipher": "aes-128-gcm", "server_key": ""}),
+    );
+    let panel = MockPanel::start(config, test_users()).await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let echoed = ss_classic_echo(inbound_port, echo_port, b"hello-ss").await;
+    assert_eq!(echoed, b"hello-ss");
+
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// VLESS over WebSocket through the node
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn vless_over_ws_echo_through_node() {
+    use futures_util::{SinkExt, StreamExt};
+    let echo_port = start_echo_server().await;
+    let inbound_port = free_port().await;
+    let config = node_config_with(
+        "vless",
+        inbound_port,
+        serde_json::json!({
+            "network": "ws",
+            "network_settings": {"path": "/ws", "host": ""}
+        }),
+    );
+    let panel = MockPanel::start(config, test_users()).await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{inbound_port}/ws"))
+        .await
+        .unwrap();
+    let (mut write, mut read) = ws.split();
+    // VLESS header, then the payload, as binary messages.
+    let mut req = Vec::new();
+    req.push(0u8);
+    req.extend_from_slice(&uuid_bytes());
+    req.push(0u8);
+    req.push(1u8);
+    req.extend_from_slice(&echo_port.to_be_bytes());
+    req.push(1u8);
+    req.extend_from_slice(&[127, 0, 0, 1]);
+    write
+        .send(tokio_tungstenite::tungstenite::Message::Binary(req.into()))
+        .await
+        .unwrap();
+    write
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            b"hello-ws".to_vec().into(),
+        ))
+        .await
+        .unwrap();
+    // Accumulate binary messages until the 2-byte VLESS response
+    // header + the echo arrive (message boundaries are not fixed).
+    let mut got = Vec::new();
+    while got.len() < 2 + 8 {
+        let msg = tokio::time::timeout(Duration::from_secs(5), read.next())
+            .await
+            .expect("no WS reply")
+            .expect("WS stream ended")
+            .unwrap();
+        if let tokio_tungstenite::tungstenite::Message::Binary(data) = msg {
+            got.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(&got[..2], &[0, 0]);
+    assert_eq!(&got[2..10], b"hello-ws");
+
+    handle.abort();
 }

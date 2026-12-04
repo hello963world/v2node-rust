@@ -24,7 +24,10 @@ traffic counters, `copy`-based relay with per-user accounting.
 | ACME certs (`dns`/`http` via Let's Encrypt, `instant-acme`) + self-signed (`self`, RSA-2048 via rcgen) + 24 h renewal check | ✅ Done |
 | Config-file watch + reload (`-w/--watch`, `notify`, 2 s debounce) | ✅ Done |
 | pprof endpoint (`PprofPort`, loopback only: `/debug/pprof/`, profile protobuf, flamegraph) | ✅ Done |
-| Benchmarks (`cargo bench`, criterion) + interop tests (mock panel + VLESS/VMess/Trojan clients) | ✅ Done — see [`BENCHMARKS.md`](BENCHMARKS.md) and [`PHASE_OPS.md`](PHASE_OPS.md) |
+| Benchmarks (`cargo bench`, criterion) + interop tests (mock panel + VLESS/VMess/Trojan/SS/WS clients) | ✅ Done — see [`BENCHMARKS.md`](BENCHMARKS.md) and [`PHASE_OPS.md`](PHASE_OPS.md) |
+| SNI fallback routing (xray `fallbacks`, PROXY v1/v2) | ✅ Done — VLESS/Trojan/AnyTLS fall back on auth failure; REALITY falls back to `dest` |
+| ML-DSA-65 for REALITY (predicted-ServerHello signing) | ✅ Done — see [`REAL_TEST_CHECKLIST.md`](REAL_TEST_CHECKLIST.md) §1/§9 for the remaining real-client check |
+| Real-panel / real-client checklist | 📋 [`REAL_TEST_CHECKLIST.md`](REAL_TEST_CHECKLIST.md) — manual gate before merge |
 | Shadowsocks (classic AEAD + AEAD-2022, TCP; UDP relay) | ✅ Done — see [`PHASE_SS.md`](PHASE_SS.md) |
 | Hysteria2 + TUIC (QUIC via quinn) | ✅ Done — see [`PHASE_QUIC.md`](PHASE_QUIC.md) |
 | AnyTLS (v1+v2 over TLS) | ✅ Done — see [`PHASE_QUIC.md`](PHASE_QUIC.md) |
@@ -43,7 +46,7 @@ traffic counters, `copy`-based relay with per-user accounting.
 | Hysteria2 | — | ✅ (QUIC) | QUIC via quinn; BBR congestion; no Salamander obfs, no Brutal CC |
 | TUIC | — | ✅ (QUIC) | QUIC via quinn; Authenticate/Connect/Packet |
 | AnyTLS | — | ✅ | v1+v2 session protocol over TLS |
-| REALITY (`security == 2`) | — | ✅ | ClientHello inspection, short_id + X25519 auth, dest fallback; no ML-DSA-65 yet |
+| REALITY (`security == 2`) | — | ✅ | ClientHello inspection, short_id + X25519 auth, dest fallback, ML-DSA-65 signing (predicted ServerHello; no HRR support) |
 | Transports (WS / gRPC / XHTTP / HTTPUpgrade) | ✅ | ✅ | Wrap VLESS/VMess/Trojan streams; gRPC needs ALPN `h2` |
 | Vision (`xtls-rprx-vision`) | — | ✅ | VLESS over TLS/REALITY, raw TCP only; flow agreement enforced |
 
