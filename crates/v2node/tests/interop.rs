@@ -636,3 +636,188 @@ async fn vless_over_ws_echo_through_node() {
 
     handle.abort();
 }
+
+// ---------------------------------------------------------------------------
+// VLESS Mux (command 3) over WS through the whole node — regression
+// for the production "address: unknown type 0" failure: mux clients
+// (xray/sing-box with multiplexing on) send no port/address after
+// the command byte, and every connection died in the header parser.
+// The client below speaks raw mux.cool frames, and sends the VLESS
+// header in 3 separate WS messages (fragmented delivery).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn vless_mux_over_ws_echo_through_node() {
+    use futures_util::{SinkExt, StreamExt};
+    let echo_port = start_echo_server().await;
+    let inbound_port = free_port().await;
+    let config = node_config_with(
+        "vless",
+        inbound_port,
+        serde_json::json!({
+            "network": "ws",
+            "network_settings": {"path": "/ws", "host": ""}
+        }),
+    );
+    let panel = MockPanel::start(config, test_users()).await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{inbound_port}/ws"))
+        .await
+        .unwrap();
+    let (mut write, mut read) = ws.split();
+
+    // VLESS header with command 3 (Mux), split across 3 messages.
+    let mut header = Vec::new();
+    header.push(0u8);
+    header.extend_from_slice(&uuid_bytes());
+    header.push(0u8); // addons len
+    header.push(3u8); // Mux
+    for chunk in header.chunks(7) {
+        write
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                chunk.to_vec().into(),
+            ))
+            .await
+            .unwrap();
+    }
+    // Mux New frame: session 1, has-target, TCP, 127.0.0.1:echo_port,
+    // first data "mux-".
+    let mut payload = vec![0u8, 1, 1, 1, 1];
+    payload.extend_from_slice(&echo_port.to_be_bytes());
+    payload.push(1u8);
+    payload.extend_from_slice(&[127, 0, 0, 1]);
+    payload.extend_from_slice(b"mux-");
+    let mut frame = (payload.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    write
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            frame.into(),
+        ))
+        .await
+        .unwrap();
+    // Keep frame with the rest.
+    let keep = v2node::mux::encode_frame(1, v2node::mux::STATUS_KEEP, 0, b"echo");
+    write
+        .send(tokio_tungstenite::tungstenite::Message::Binary(keep.into()))
+        .await
+        .unwrap();
+
+    // Accumulate messages: [0,0] response header, then frames whose
+    // reassembled data payloads must equal "mux-echo".
+    let mut raw: Vec<u8> = Vec::new();
+    let mut data = Vec::new();
+    while data.len() < 8 {
+        let msg = tokio::time::timeout(Duration::from_secs(5), read.next())
+            .await
+            .expect("no WS reply")
+            .expect("WS stream ended")
+            .unwrap();
+        if let tokio_tungstenite::tungstenite::Message::Binary(bytes) = msg {
+            raw.extend_from_slice(&bytes);
+        }
+        // Parse complete frames out of `raw` (after the 2-byte
+        // VLESS response header).
+        let mut pos = 2;
+        data.clear();
+        while raw.len() >= pos + 2 {
+            let n = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+            if raw.len() < pos + 2 + n {
+                break;
+            }
+            let p = &raw[pos + 2..pos + 2 + n];
+            assert_eq!(&p[..2], &[0, 1]);
+            if p[2] == v2node::mux::STATUS_KEEP {
+                data.extend_from_slice(&p[4..]);
+            }
+            pos += 2 + n;
+        }
+    }
+    assert_eq!(&raw[..2], &[0, 0]);
+    assert_eq!(data, b"mux-echo");
+
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// VLESS UDP (command 2) over WS through the whole node: framed
+// records to a UDP echo server and back. Ignored in the sandbox,
+// which blocks UDP send_to (EPERM); run where UDP is permitted.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+async fn vless_udp_over_ws_echo_through_node() {
+    use futures_util::{SinkExt, StreamExt};
+    // UDP echo server.
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65535];
+        loop {
+            let (n, src) = udp.recv_from(&mut buf).await.unwrap();
+            udp.send_to(&buf[..n], src).await.unwrap();
+        }
+    });
+
+    let inbound_port = free_port().await;
+    let config = node_config_with(
+        "vless",
+        inbound_port,
+        serde_json::json!({
+            "network": "ws",
+            "network_settings": {"path": "/ws", "host": ""}
+        }),
+    );
+    let panel = MockPanel::start(config, test_users()).await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{inbound_port}/ws"))
+        .await
+        .unwrap();
+    let (mut write, mut read) = ws.split();
+    // VLESS header, command 2 (UDP), target = the UDP echo server;
+    // then one framed record, itself split across two messages.
+    let mut req = Vec::new();
+    req.push(0u8);
+    req.extend_from_slice(&uuid_bytes());
+    req.push(0u8);
+    req.push(2u8);
+    req.extend_from_slice(&udp_port.to_be_bytes());
+    req.push(1u8);
+    req.extend_from_slice(&[127, 0, 0, 1]);
+    req.extend_from_slice(&8u16.to_be_bytes());
+    req.extend_from_slice(b"udp-echo");
+    let (a, b) = req.split_at(req.len() - 3);
+    write
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            a.to_vec().into(),
+        ))
+        .await
+        .unwrap();
+    write
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            b.to_vec().into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut got = Vec::new();
+    while got.len() < 2 + 2 + 8 {
+        let msg = tokio::time::timeout(Duration::from_secs(5), read.next())
+            .await
+            .expect("no WS reply")
+            .expect("WS stream ended")
+            .unwrap();
+        if let tokio_tungstenite::tungstenite::Message::Binary(data) = msg {
+            got.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(&got[..2], &[0, 0]); // VLESS response header
+    assert_eq!(&got[2..4], &8u16.to_be_bytes()); // record length
+    assert_eq!(&got[4..12], b"udp-echo");
+
+    handle.abort();
+}

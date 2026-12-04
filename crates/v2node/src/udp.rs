@@ -3,14 +3,12 @@
 //! `serve_udp_inbound` serves one UDP socket (bound by the node
 //! controller on the same port as the TCP inbound) for:
 //!
-//! * **VLESS UDP** — project framing (this is *not* the standard
-//!   VLESS UDP-over-TCP, which stays unimplemented): the first
-//!   datagram from a client carries a VLESS request header
-//!   (command 2) + payload; subsequent datagrams from the same
-//!   client are raw payload for the same session, and replies are
-//!   raw payload. The standard framing tunnels UDP *inside* the
-//!   TCP connection as `[len:u16be][packet]` records; that is a
-//!   different code path and is still TODO.
+//! * **VLESS UDP** — two framings: (a) the project datagram
+//!   framing on this UDP socket (first datagram carries the VLESS
+//!   header; see below), and (b) the standard VLESS UDP-over-stream
+//!   framing (`relay_vless_udp_stream`): after a command-2 header
+//!   on a TCP/WS connection, `[len:u16be][packet]` records in both
+//!   directions to the header's single target.
 //! * **Shadowsocks UDP, classic AEAD** — each datagram is
 //!   self-contained: `salt + AEAD(address + payload)` (SIP004).
 //!   The user is identified once per client address (trial-decrypt,
@@ -43,7 +41,7 @@
 
 use crate::error::Error;
 use crate::limiter::TokenBucket;
-use crate::proxy::{parse_vless_request, Address, InboundCtx, VlessCommand};
+use crate::proxy::{parse_vless_request, Address, InboundCtx, VlessCommand, VlessRequest};
 use crate::shadowsocks::{
     aes_block_decrypt, aes_block_encrypt, encode_ss_address, now_unix, parse_ss_address,
     ShadowsocksConfig, TAG_LEN, TIMESTAMP_MAX_DIFF_SECS,
@@ -209,6 +207,101 @@ impl ReplyCrypto {
             }
         }
     }
+}
+
+/// Relay one VLESS UDP session carried inside a stream (command
+/// 2 — the standard VLESS UDP-over-stream framing, distinct from
+/// the datagram-socket framing in `serve_udp_inbound`).
+///
+/// After the VLESS header, the stream carries records of
+/// `[len: u16be][packet]` in both directions, every packet destined
+/// to the header's single target address (xray-core semantics;
+/// real clients route DNS this way). Replies are framed the same.
+/// The VLESS response header is written first. Traffic is counted
+/// per user and the shared token bucket throttles both directions,
+/// like every other relay. The session ends on stream EOF/error
+/// or after [`UDP_IDLE_TIMEOUT`] without a reply.
+pub async fn relay_vless_udp_stream<S>(
+    stream: S,
+    req: &VlessRequest,
+    user_key: &str,
+    traffic: &Arc<TrafficCounter>,
+    bucket: Option<Arc<TokenBucket>>,
+) -> Result<(), Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let target = req.address.resolve(req.port).await?;
+    let bind: &str = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket.connect(target).await?;
+    let socket = Arc::new(socket);
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    write_half
+        .write_all(&crate::proxy::vless_response_header())
+        .await?;
+    write_half.flush().await?;
+
+    let up_socket = Arc::clone(&socket);
+    let up_key = user_key.to_string();
+    let up_traffic = Arc::clone(traffic);
+    let up_bucket = bucket.clone();
+    // client -> target: length-prefixed records off the stream.
+    // `read_exact` reassembles records split across any number of
+    // stream reads / WS messages.
+    let client_to_target = async move {
+        let mut len_buf = [0u8; 2];
+        loop {
+            if read_half.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let len = u16::from_be_bytes(len_buf) as usize;
+            if len == 0 {
+                continue; // keepalive padding record
+            }
+            let mut packet = vec![0u8; len];
+            if read_half.read_exact(&mut packet).await.is_err() {
+                break;
+            }
+            crate::limiter::wait_for_tokens(&up_bucket, len as u64).await;
+            if up_socket.send(&packet).await.is_err() {
+                break;
+            }
+            up_traffic.tx(&up_key, len as u64);
+        }
+    };
+    // target -> client: one framed record per datagram.
+    let target_to_client = async move {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            match tokio::time::timeout(UDP_IDLE_TIMEOUT, socket.recv(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    crate::limiter::wait_for_tokens(&bucket, n as u64).await;
+                    traffic.rx(user_key, n as u64);
+                    let mut record = Vec::with_capacity(2 + n);
+                    record.extend_from_slice(&(n as u16).to_be_bytes());
+                    record.extend_from_slice(&buf[..n]);
+                    if write_half.write_all(&record).await.is_err() {
+                        break;
+                    }
+                    if write_half.flush().await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    };
+    tokio::select! {
+        _ = client_to_target => {}
+        _ = target_to_client => {}
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
