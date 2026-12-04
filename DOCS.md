@@ -91,6 +91,29 @@ against an existing install keeps the existing `config.json`
 and acts as an update (`pull` + recreate). `--dry-run` prints
 everything it would do without changing the system.
 
+## Migrating from the old Go v2node
+
+`script/migrate.sh` upgrades an existing Go v2node server in
+place:
+
+1. Detects the old install (systemd or OpenRC service
+   `v2node`, config at `/etc/v2node/config.json`) and prints
+   the settings it found (API key masked).
+2. Backs up the config, binary dir, unit file and management
+   script to `/opt/v2node-migration-backup-<timestamp>`.
+3. Installs Docker + prerequisites if missing.
+4. Stops and disables the old service (files kept).
+5. Deploys the Rust node in Docker reusing the **same**
+   `config.json` verbatim — same panel host, node ID and key,
+   same log level.
+6. Verifies panel sync + inbound listening from the container
+   logs (up to 60 s). On failure it automatically rolls back:
+   container removed, old service re-enabled and started.
+7. With `--remove-old`, the old binary/unit files are also
+   deleted after a successful migration (the backup remains).
+
+`--dry-run` prints the full plan without changing anything.
+
 ## Logging
 
 The `Log` section controls logging. All fields are optional

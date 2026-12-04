@@ -16,6 +16,19 @@ panel address, node ID and node key, then pulls the official
 image (`ghcr.io/hello963world/v2node-rust`) and starts the node.
 Non-interactive: `bash install-docker.sh --api-host URL --node-id N --api-key KEY`
 
+### Migrate from the old Go v2node
+
+On a server already running the old (Go) v2node:
+
+```sh
+wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/migrate.sh && bash migrate.sh
+```
+
+Backs up the old install, stops the old service, and starts
+the new node in Docker with the **same** `config.json` (same
+panel, node ID and key). If the new node fails verification it
+rolls back to the old service automatically.
+
 ### One-click (systemd)
 
 ```sh
