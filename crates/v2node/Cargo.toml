@@ -20,6 +20,7 @@ dashmap.workspace = true
 reqwest.workspace = true
 rmp-serde.workspace = true
 rustls.workspace = true
+rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -31,4 +32,5 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+rcgen = "0.14"
 tokio = { workspace = true, features = ["test-util"] }

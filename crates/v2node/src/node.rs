@@ -144,21 +144,16 @@ impl NodeController {
         }
     }
 
-    /// Start the proxy inbound for this node (Phase 3).
-    /// Only `vless`/`trojan` over plain TCP are served so far, and
-    /// only when the node has no TLS (`security == 0`): serving a
-    /// TLS/REALITY node without its outer layer would expose user
-    /// traffic in the clear, so those nodes sync/report but do not
-    /// serve yet (see RUST_REWRITE_PLAN.md).
+    /// Start the proxy inbound for this node (Phase 3 + TLS Phase 1).
+    /// `vless`/`trojan` are served over plain TCP when the node has
+    /// no TLS (`security == 0`) and over rustls-terminated TLS when
+    /// `security == 1` (cert/key from `info.cert`, written by
+    /// `request_cert` for `remote` mode). If the TLS config cannot
+    /// be loaded the node syncs/reports but does **not** serve —
+    /// falling back to plain TCP would expose user traffic in the
+    /// clear. `security == 2` (REALITY) still warns and does not
+    /// serve; that is a later phase, not half-implemented here.
     async fn start_inbound(&self, info: &NodeInfo) {
-        if info.security != 0 {
-            tracing::warn!(
-                protocol = %info.node_type,
-                security = info.security,
-                "TLS/REALITY inbound not yet implemented; node will sync but not serve"
-            );
-            return;
-        }
         match info.node_type.as_str() {
             "vless" | "trojan" => {}
             other => {
@@ -166,6 +161,33 @@ impl NodeController {
                 return;
             }
         }
+        // TLS config is loaded once, before binding, so a bad cert
+        // fails loudly at startup instead of per connection.
+        let tls_config = if info.security == 1 {
+            match crate::tls::load_server_config(&info.cert.cert_file, &info.cert.key_file) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::error!(error = %e, protocol = %info.node_type, "failed to load TLS certificate; node will sync but not serve");
+                    return;
+                }
+            }
+        } else if info.security == 2 {
+            tracing::warn!(
+                protocol = %info.node_type,
+                security = info.security,
+                "REALITY inbound not yet implemented; node will sync but not serve"
+            );
+            return;
+        } else if info.security != 0 {
+            tracing::warn!(
+                protocol = %info.node_type,
+                security = info.security,
+                "unknown security mode; node will sync but not serve"
+            );
+            return;
+        } else {
+            None
+        };
         let listen = format!(
             "{}:{}",
             if info.common.listen_ip.is_empty() {
@@ -186,12 +208,27 @@ impl NodeController {
             tag: info.tag.clone(),
         });
         let protocol = info.node_type.clone();
-        tracing::info!(listen = %listen, protocol = %protocol, "inbound listening");
-        tokio::spawn(async move {
-            if let Err(e) = crate::proxy::serve_inbound(&protocol, listener, ctx).await {
-                tracing::error!(error = %e, "inbound stopped");
+        match tls_config {
+            Some(config) => {
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                tracing::info!(listen = %listen, protocol = %protocol, security = "tls", "inbound listening");
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        crate::proxy::serve_tls_inbound(&protocol, listener, acceptor, ctx).await
+                    {
+                        tracing::error!(error = %e, "inbound stopped");
+                    }
+                });
             }
-        });
+            None => {
+                tracing::info!(listen = %listen, protocol = %protocol, "inbound listening");
+                tokio::spawn(async move {
+                    if let Err(e) = crate::proxy::serve_inbound(&protocol, listener, ctx).await {
+                        tracing::error!(error = %e, "inbound stopped");
+                    }
+                });
+            }
+        }
     }
 
     /// Initial user fetch + limiter creation.

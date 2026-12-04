@@ -18,8 +18,9 @@ traffic counters, `copy`-based relay with per-user accounting.
 | Limiter (per-user speed + device limits) | ✅ Done |
 | Dispatcher / routing rules | ✅ Done |
 | VLESS + Trojan inbounds (TCP, plain) | ✅ Done |
+| TLS inbounds (VLESS/Trojan over rustls TLS 1.2/1.3, PEM cert/key) | ✅ Done |
 | VMess, Shadowsocks, Hysteria2, TUIC, AnyTLS | ⏳ Not yet |
-| TLS / REALITY inbounds, XTLS Vision | ⏳ Not yet |
+| REALITY inbounds, XTLS Vision | ⏳ Not yet |
 | ACME / self-signed certs, config watch, pprof | ⏳ Not yet |
 
 Full plan, research record and honest status:

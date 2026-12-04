@@ -14,6 +14,7 @@ pub mod logging;
 pub mod node;
 pub mod panel;
 pub mod proxy;
+pub mod tls;
 pub mod traffic;
 
 pub use error::Error;

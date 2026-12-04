@@ -12,6 +12,13 @@
 //!     share one bucket, like Go's dispatcher; throttling disables
 //!     the splice fast path, also like Go's `CanSpliceCopy = 3`).
 //!
+//!   * **TLS** — `serve_tls_inbound` terminates TLS 1.2/1.3 with
+//!     rustls (`tls.rs`: PEM chain + key, no client auth, no ALPN)
+//!     and hands the decrypted stream to the same handlers, so
+//!     VLESS/Trojan over TLS work with no handler changes. A
+//!     failed handshake drops the connection; there is never a
+//!     fallback to plain TCP.
+//!
 //! NOT yet implemented (honest stubs — see RUST_REWRITE_PLAN.md):
 //! VMess, Shadowsocks, Hysteria2, TUIC, AnyTLS, REALITY, XTLS Vision,
 //! UDP relay, WebSocket/gRPC/XHTTP transports.
@@ -24,6 +31,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 
 // ---------------------------------------------------------------------------
 // Addresses
@@ -585,6 +593,52 @@ pub async fn serve_inbound(
     }
 }
 
+/// Serve a single TLS inbound: accept TCP, run the TLS handshake,
+/// then dispatch the decrypted stream to the same protocol handler
+/// as the plain inbound. The `Handler` enum is generic over
+/// `AsyncRead + AsyncWrite`, and `tokio_rustls::server::TlsStream`
+/// implements both, so no handler changes are needed.
+///
+/// A failed handshake is logged (debug) and the connection dropped
+/// — never a panic, and never a fallback to plain TCP: a client
+/// that cannot complete TLS must not get the protocol in the clear.
+/// Runs until the listener errors.
+pub async fn serve_tls_inbound(
+    protocol: &str,
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    ctx: Arc<InboundCtx>,
+) -> Result<(), Error> {
+    let handler = match protocol {
+        "vless" => Handler::Vless(VlessHandler),
+        "trojan" => Handler::Trojan(TrojanHandler),
+        other => {
+            return Err(Error::Proxy(format!(
+                "protocol {other} is not implemented yet (Phase 3 — see RUST_REWRITE_PLAN.md)"
+            )));
+        }
+    };
+    let proto = protocol.to_string();
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let ctx = Arc::clone(&ctx);
+        let proto = proto.clone();
+        tokio::spawn(async move {
+            let tls_stream = match acceptor.accept(stream).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!(error = %e, peer = %peer, protocol = %proto, "TLS handshake failed");
+                    return;
+                }
+            };
+            if let Err(e) = handler.handle(tls_stream, ctx).await {
+                tracing::debug!(error = %e, protocol = %proto, "connection failed");
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,5 +718,147 @@ mod tests {
         assert_eq!((up, down), (5, 5));
         let out = traffic.take_reportable(0, |_| 1);
         assert_eq!(out, vec![(1, 5, 5)]);
+    }
+
+    /// Test-only verifier that accepts any server certificate.
+    /// The server under test presents an rcgen self-signed cert, so
+    /// there is no trust anchor to verify against. Never use this
+    /// outside tests.
+    #[derive(Debug)]
+    struct AcceptAnyCert;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::CryptoProvider::get_default()
+                .map(|p| p.signature_verification_algorithms.supported_schemes())
+                .unwrap_or_default()
+        }
+    }
+
+    /// End-to-end: `serve_tls_inbound` terminates TLS, then serves
+    /// VLESS to a local echo upstream — and a garbage (non-TLS)
+    /// connection beforehand only drops that connection, not the
+    /// inbound.
+    #[tokio::test]
+    async fn tls_inbound_serves_vless() {
+        // Self-signed cert via rcgen, loaded through tls.rs.
+        let dir = std::env::temp_dir()
+            .join(format!("v2node-tls-proxy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("rcgen self-signed cert");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, certified.cert.pem()).unwrap();
+        std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+        let server_config = crate::tls::load_server_config(
+            cert_path.to_str().unwrap(),
+            key_path.to_str().unwrap(),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(server_config);
+
+        // Echo upstream (the VLESS target).
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = upstream.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = tokio::io::split(stream);
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+
+        // Inbound context with one known user.
+        let uuid_str = "00112233-4455-6677-8899-aabbccddeeff".to_string();
+        let mut users = HashMap::new();
+        users.insert(uuid_str.clone(), 1i64);
+        let ctx = Arc::new(InboundCtx {
+            users: Arc::new(tokio::sync::RwLock::new(users)),
+            traffic: Arc::new(TrafficCounter::new()),
+            limiters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            tag: "test".to_string(),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inbound_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = serve_tls_inbound("vless", listener, acceptor, ctx).await;
+        });
+
+        // 1. A non-TLS connection must be dropped, not crash the inbound.
+        {
+            let mut raw = TcpStream::connect(("127.0.0.1", inbound_port))
+                .await
+                .unwrap();
+            raw.write_all(b"this is not a TLS ClientHello").await.unwrap();
+            drop(raw);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // 2. A real TLS client speaking VLESS reaches the echo upstream.
+        let client_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let tcp = TcpStream::connect(("127.0.0.1", inbound_port))
+            .await
+            .unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        let mut header = vec![0u8];
+        header.extend_from_slice(&[
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ]);
+        header.push(0); // no addons
+        header.push(1); // TCP
+        header.extend_from_slice(&upstream_port.to_be_bytes());
+        header.push(1); // ipv4
+        header.extend_from_slice(&[127, 0, 0, 1]);
+        header.extend_from_slice(b"hello");
+        tls.write_all(&header).await.unwrap();
+        let mut resp = [0u8; 2];
+        tls.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0, 0]);
+        let mut buf = [0u8; 5];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -149,7 +149,7 @@ experimental until interop-tested against a real xray client.
 | 0 | Audit + design doc (this file) | Done (audit files + this plan) |
 | 1 | Workspace skeleton: Cargo workspace, `v2node` binary, CLI, config, logging, errors | Done — `cargo check` clean |
 | 2 | Panel client + node sync + traffic accounting + limiter + cert | Done (typed models, ETag, msgpack/JSON users, sync/report tasks, token bucket, cert modes none/file/remote; ACME/self-signed still stub) |
-| 3 | Proxy core: inbounds/outbounds, dispatcher/routing, Shadowsocks/Trojan/VLESS, VMess | Partial — VLESS + Trojan (TCP, plain) done; dispatcher done; VMess/Shadowsocks/Hysteria2/TUIC/AnyTLS/REALITY/Vision/UDP/WS/gRPC/XHTTP not yet |
+| 3 | Proxy core: inbounds/outbounds, dispatcher/routing, Shadowsocks/Trojan/VLESS, VMess | Partial — VLESS + Trojan (TCP, plain + TLS) done; dispatcher done; VMess/Shadowsocks/Hysteria2/TUIC/AnyTLS/REALITY/Vision/UDP/WS/gRPC/XHTTP not yet |
 | 4 | Optimization + hardening: release profile, zero-copy, benchmarks, tests | Partial — release profile + clippy + 19 tests done; benchmarks + interop tests pending |
 | 5 | Docs + release: English README, GitHub Actions `cargo build --release`, install notes | Planned |
 
@@ -231,19 +231,83 @@ each major decision. Sources consulted:
   (UniProxy API 兼容；`UpdatePeriodic` 默认 60 秒；ETag 增量更新；
   Shadowsocks2022 需 `cipher`/`server_key`；V2ray/Vmess/Vless/Trojan/Shadowsocks 节点类型)
 
+### TLS inbound (Phase 1)
+
+Decisions recorded from this research: `ServerConfig::builder()
+.with_no_client_auth().with_single_cert(chain, key)` with the
+rustls 0.23 defaults (TLS 1.2 + 1.3, `ring` provider); PEM chain
++ key loaded via `rustls-pemfile` 2 (`certs()` iterator,
+`private_key()` accepts PKCS#8 / PKCS#1 RSA / SEC1 EC — the same
+loop the s3s/krill examples hand-roll); ALPN left empty (VLESS /
+Trojan negotiate no ALPN — xray only sets ALPN for HTTP/2-style
+transports such as `h3` for Hysteria2/TUIC); SNI is not inspected
+and no xray-style SNI/ALPN/path fallback is implemented — a
+failed handshake drops the connection, and a failed cert load
+means the node does not serve at all (never a plain-TCP fallback).
+
+#### English
+- A TLS server and client in Rust with rustls and tokio-rustls —
+  https://friendlyuser.github.io/posts/tech/rust/Using_Rustls_A_Modern_TLS_Library_for_Rust/
+  (rustls 0.23.46 + tokio-rustls 0.26.6; `ServerConfig::builder()`
+  defaults to TLS 1.2 + 1.3; `with_no_client_auth()` then
+  `with_single_cert(certs, key)`; `TlsAcceptor::accept` per
+  connection, handshake failure drops that connection)
+- TLS/SSL with rustls —
+  https://rs4ts.dev/27-security/05-tls-ssl/
+  (type-state builder enforces the client-auth choice before
+  `with_single_cert`; ALPN is a per-protocol setting, required
+  for e.g. HTTP/2 — not for raw proxy protocols)
+- s3s HTTPS example —
+  https://telematik.prakinf.tu-ilmenau.de/gitlab/pub/s3s/-/blame/5b238ecc88c44d29a79ab0b489fa2b4b0865c5ec/crates/s3s/examples/https.rs
+  (`rustls_pemfile::certs` + `read_one` loop over
+  Pkcs8/Pkcs1/Sec1 key items; `with_single_cert` error mapped to
+  `io::Error`)
+- krill TLS server config (docs.rs source) —
+  https://docs.rs/crate/krill/latest/source/src/daemon/http/tls.rs
+  (same builder + `read_certs`/`read_key` shape)
+- Trojan Protocol, Xray-core Internals —
+  https://xray-internals.hidandelion.com/protocols/trojan.html
+  (Trojan has no own encryption — it relies entirely on the TLS
+  transport; fallback is a 3-level SNI/ALPN/path match for
+  invalid connections; valid password → raw proxied response,
+  no response header)
+- Camouflage and Routing by Domain via SNI Fallback (Project X) —
+  https://xtls.github.io/en/document/level-1/fallbacks-with-sni.html
+  (VLESS/Trojan hide in plain sight inside TLS; after decrypt,
+  auth failure forwards to `dest` by SNI/ALPN/path match)
+
+#### Chinese （中文）
+- Tokio TLS 实战：用 rustls 给异步服务加上传输层加密的完整示例 —
+  https://www.mzph.cn/news/35239
+  （rustls 0.23 + tokio-rustls 0.26 + rustls-pemfile 2；
+  `ServerConfig::builder().with_no_client_auth().with_single_cert`；
+  每个连接 spawn 协程做 `acceptor.accept`，握手失败只丢弃该连接）
+- Reality 协议原理深度拆解：VLESS 偷取 SNI 与 TLS 1.3 握手伪装机制 —
+  https://www.haiwaiwiki.com/protocol/reality-sni-camouflaging-and-handshake/
+  （Trojan 与 WS+TLS 的核心相同：在真实 TLS 之上承载代理流量，
+  服务端持有合法证书，代理数据作为 TLS Application Data 传输；
+  TLS 1.3 下 SNI 仍明文传输；REALITY 则是借用真实网站握手、无需
+  本地证书——与 TLS 入站是不同的实现，故 REALITY 单独立为后续阶段）
+
 ## 5. Honest status / what is NOT done
 
 - Phase 1 done; Phase 2 done (typed panel client, sync loop, traffic
   accounting, limiter, cert modes none/file/remote); Phase 3 partial:
   **VLESS and Trojan inbounds are implemented** (TCP only, plain
-  TCP when the node has no TLS; TLS/REALITY nodes sync/report but do
-  not serve yet), dispatcher with the full panel route-action set.
-  `cargo test`: 19 tests pass; `cargo clippy`: clean; release build
-  verified (4.58 MB binary).
+  TCP when the node has no TLS, rustls-terminated TLS 1.2/1.3 when
+  `security == 1`; a bad cert means the node does not serve — no
+  plain-TCP fallback; REALITY nodes still sync/report but do not
+  serve), dispatcher with the full panel route-action set.
+  `cargo test`: 27 tests pass (incl. TLS load + end-to-end TLS/VLESS
+  handshake tests); `cargo clippy`: clean; release build
+  verified (4.83 MB binary).
 - **Stubs (marked in code, not hidden):** VMess, Shadowsocks,
   Hysteria2, TUIC, AnyTLS, REALITY / XTLS Vision, UDP relay,
   WebSocket/gRPC/XHTTP transports, ACME (dns/http) and self-signed
-  cert generation, config-file watch reload, pprof. See §6.
+  cert generation, config-file watch reload, pprof. TLS inbound is
+  done (Phase 1); SNI-based fallback routing (xray `fallbacks`) is
+  not implemented — a non-proxy TLS connection is dropped, not
+  forwarded. See §6.
 - **Not tested against a real panel or real xray clients yet.**
   `cargo check`/`cargo test` verify compilation and unit behaviour
   only; interop testing against a real V2Board panel and real
