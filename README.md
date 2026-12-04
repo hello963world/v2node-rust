@@ -1,22 +1,57 @@
-# v2node-rust
-A v2board backend base on moddified xray-core.
-A V2Board node server based on a modified xray-core.
+# v2node-rust — Rust rewrite (branch `rust-rewrite`)
 
-**Note: This project must be used together with the [modified V2Board](https://github.com/wyx2685/v2board)**
+> **Work in progress — not production-ready.** The Go version on
+> `main` stays the working version until this Rust branch passes
+> interop tests against a real V2Board panel and real clients.
 
-## Software Installation
+A V2Board backend node server, rewritten in Rust for performance:
+tokio multi-thread runtime, lock-free token-bucket limiter, sharded
+traffic counters, `copy`-based relay with per-user accounting.
 
-### One-Click Installation
+## Status
 
-```
-wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/install.sh && bash install.sh
-```
+| Area | State |
+|---|---|
+| CLI (`server` / `version`), Go-compatible config | ✅ Done |
+| Panel client (V2 `/api/v2/server/config`, UniProxy user/push/alive/alivelist, ETag, msgpack/JSON) | ✅ Done |
+| Node sync, user diff, traffic + online reporting | ✅ Done |
+| Limiter (per-user speed + device limits) | ✅ Done |
+| Dispatcher / routing rules | ✅ Done |
+| VLESS + Trojan inbounds (TCP, plain) | ✅ Done |
+| VMess, Shadowsocks, Hysteria2, TUIC, AnyTLS | ⏳ Not yet |
+| TLS / REALITY inbounds, XTLS Vision | ⏳ Not yet |
+| ACME / self-signed certs, config watch, pprof | ⏳ Not yet |
+
+Full plan, research record and honest status:
+[`RUST_REWRITE_PLAN.md`](RUST_REWRITE_PLAN.md). Go audit:
+[`AUDIT.md`](AUDIT.md). Panel audit:
+[`V2BOARD_AUDIT.md`](V2BOARD_AUDIT.md).
 
 ## Build
-``` bash
-GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'github.com/hello963world/v2node-rust/cmd.version=$version' -s -w -buildid="
+
+```sh
+cargo build --release
+./target/release/v2node version
+./target/release/v2node server --config /etc/v2node/config.json
 ```
 
-## Stars Growth History
+Config format is identical to the Go version:
 
-[![Stargazers over time](https://starchart.cc/hello963world/v2node-rust.svg?variant=adaptive)](https://starchart.cc/hello963world/v2node-rust)
+```json
+{
+  "Log": {"Level": "warning", "Output": "", "Access": "none"},
+  "Nodes": [{"ApiHost": "https://example.com/", "NodeID": 1,
+             "ApiKey": "<key>", "Timeout": 15}]
+}
+```
+
+## Design notes
+
+- Pure Rust core: no xray-core, no Go sidecar.
+- `PanelApi` trait + `InboundHandler` trait with enum (static)
+  dispatch; `PanelClientBuilder` for construction.
+- Lock-free token bucket (atomic refill) and `DashMap` traffic
+  counters; boxed 16 KiB relay buffers; allocation-free Trojan
+  password check and dispatcher domain matching.
+- Release profile: `opt-level = 3`, LTO, `codegen-units = 1`,
+  `strip = true`.
