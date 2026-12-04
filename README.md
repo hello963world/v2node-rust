@@ -11,23 +11,20 @@ Full documentation: [DOCS.md](DOCS.md).
 wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/install-docker.sh && bash install-docker.sh
 ```
 
-Installs Docker and all prerequisites if needed, asks for your
-panel address, node ID and node key, then pulls the official
-image (`ghcr.io/hello963world/v2node-rust`) and starts the node.
-Non-interactive: `bash install-docker.sh --api-host URL --node-id N --api-key KEY`
+One smart script that inspects the server first:
 
-### Migrate from the old Go v2node
+- **Nothing installed** — installs Docker and prerequisites,
+  asks for your panel address, node ID and node key, and
+  starts the node from the official image
+  (`ghcr.io/hello963world/v2node-rust`).
+- **Old Go v2node found** (systemd/OpenRC service *or* a
+  Docker container) — backs it up, stops it, and migrates to
+  the new node with the same settings, with automatic
+  rollback if the new node fails verification.
+- **v2node-rust already installed** — updates it to the
+  latest image and says so.
 
-On a server already running the old (Go) v2node:
-
-```sh
-wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/migrate.sh && bash migrate.sh
-```
-
-Backs up the old install, stops the old service, and starts
-the new node in Docker with the **same** `config.json` (same
-panel, node ID and key). If the new node fails verification it
-rolls back to the old service automatically.
+Non-interactive fresh install: `bash install-docker.sh --api-host URL --node-id N --api-key KEY`
 
 ### One-click (systemd)
 

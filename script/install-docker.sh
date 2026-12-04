@@ -1,33 +1,49 @@
 #!/usr/bin/env bash
-# v2node-rust — easy Docker installer.
+# v2node-rust — smart installer / migrator / updater.
 #
 # One command:
 #   wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/install-docker.sh && bash install-docker.sh
 #
-# What it does:
-#   1. Installs Docker (+ compose plugin) if missing, plus prerequisites.
-#   2. Asks for the panel address, node ID and node key (or takes flags).
-#   3. Writes config.json + docker-compose.yml and starts the node with
-#      the official image ghcr.io/hello963world/v2node-rust:latest.
+# The script inspects the server first and does the right thing:
+#   * Nothing installed        -> fresh install: installs Docker +
+#                                 prerequisites if needed, asks for the
+#                                 panel address / node ID / node key,
+#                                 starts the node in Docker.
+#   * Old Go v2node as a       -> migration: backs the old install up,
+#     systemd/OpenRC service      stops it, starts the new node in
+#                                 Docker with the SAME config. Rolls
+#                                 back automatically if the new node
+#                                 fails verification.
+#   * Old Go v2node in Docker  -> same migration (the old container is
+#                                 stopped and its restart disabled).
+#   * New v2node-rust already  -> update: pulls the latest image and
+#     installed                   recreates the container, and says so.
 #
-# Flags (all optional; flags skip the matching prompt):
-#   --api-host URL   Panel address, e.g. https://panel.example.com/
-#   --node-id N      Node ID from the panel
-#   --api-key KEY    Node key from the panel
+# Flags (all optional):
+#   --api-host URL   Panel address (fresh install; skips the prompt)
+#   --node-id N      Node ID (fresh install)
+#   --api-key KEY    Node key (fresh install)
 #   --dir DIR        Install directory (default /opt/v2node-docker)
 #   --image IMAGE    Image to run (default ghcr.io/hello963world/v2node-rust:latest)
 #   --dry-run        Print what would happen, change nothing
 #   --yes            Non-interactive: fail instead of prompting
+#
+# Env overrides (testing / unusual layouts):
+#   OLD_CONFIG       Old config path (default /etc/v2node/config.json)
+#   OLD_BIN_DIR      Old binary dir (default /usr/local/v2node)
 
 set -euo pipefail
 
 INSTALL_DIR="/opt/v2node-docker"
 IMAGE="ghcr.io/hello963world/v2node-rust:latest"
+OLD_CONFIG="${OLD_CONFIG:-/etc/v2node/config.json}"
+OLD_BIN_DIR="${OLD_BIN_DIR:-/usr/local/v2node}"
 API_HOST=""
 NODE_ID=""
 API_KEY=""
 DRY_RUN=0
 ASSUME_YES=0
+BACKUP_DIR=""
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -49,7 +65,7 @@ while [ $# -gt 0 ]; do
     --image)    IMAGE="$2"; shift 2 ;;
     --dry-run)  DRY_RUN=1; shift ;;
     --yes)      ASSUME_YES=1; shift ;;
-    -h|--help)  sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help)  sed -n '2,40p' "$0"; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
 done
@@ -64,10 +80,53 @@ ask() { # ask VAR "Prompt" — fills VAR if empty; dies in --yes mode
   printf -v "$var" '%s' "$val"
 }
 
-# ---------- prerequisites ----------
+# ================= detection =================
+HAVE_DOCKER=0
+OUR_INSTALL=0
+OLD_SERVICE=""
+OLD_SERVICE_ACTIVE=0
+OLD_CONTAINERS=""
+OLD_CONFIG_EXISTS=0
+
+detect() {
+  command -v docker >/dev/null 2>&1 && HAVE_DOCKER=1
+
+  # Our own install: our compose file in INSTALL_DIR, or a running
+  # container from our image.
+  if [ -f "$INSTALL_DIR/docker-compose.yml" ] \
+     && grep -q "v2node-rust" "$INSTALL_DIR/docker-compose.yml" 2>/dev/null; then
+    OUR_INSTALL=1
+  fi
+
+  # Old service (systemd / OpenRC)
+  if command -v systemctl >/dev/null 2>&1 \
+     && systemctl list-unit-files v2node.service 2>/dev/null | grep -q "^v2node"; then
+    OLD_SERVICE="systemd"
+    systemctl is-active --quiet v2node 2>/dev/null && OLD_SERVICE_ACTIVE=1
+  elif [ -f /etc/init.d/v2node ]; then
+    OLD_SERVICE="openrc"
+    OLD_SERVICE_ACTIVE=1
+  fi
+
+  [ -f "$OLD_CONFIG" ] && OLD_CONFIG_EXISTS=1
+
+  # Old node in Docker: a running container that mounts the old
+  # config dir and does NOT run our image.
+  if [ "$HAVE_DOCKER" = 1 ]; then
+    local cid cimg cmounts
+    for cid in $(docker ps -q 2>/dev/null); do
+      cimg=$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null || echo "")
+      case "$cimg" in *v2node-rust*) OUR_INSTALL=1; continue ;; esac
+      cmounts=$(docker inspect --format '{{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}' "$cid" 2>/dev/null || echo "")
+      case "$cmounts" in *"/etc/v2node"*) OLD_CONTAINERS="$OLD_CONTAINERS $cid" ;; esac
+    done
+  fi
+}
+
+# ================= prerequisites / docker =================
 install_prereqs() {
   local missing=""
-  for c in curl; do command -v "$c" >/dev/null 2>&1 || missing="$missing $c"; done
+  for c in curl python3; do command -v "$c" >/dev/null 2>&1 || missing="$missing $c"; done
   if [ -n "$missing" ]; then
     info "Installing prerequisites:$missing"
     if command -v apt-get >/dev/null 2>&1; then
@@ -95,8 +154,8 @@ install_docker() {
     else
       curl -fsSL https://get.docker.com | $SUDO sh
     fi
+    HAVE_DOCKER=1
   fi
-  # compose plugin
   if [ "$DRY_RUN" = 0 ] && ! docker compose version >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
       info "Installing docker compose plugin..."
@@ -105,7 +164,6 @@ install_docker() {
   fi
   docker compose version >/dev/null 2>&1 || [ "$DRY_RUN" = 1 ] \
     || die "docker compose plugin is not available"
-  # make sure the daemon is up
   if command -v systemctl >/dev/null 2>&1; then
     run $SUDO systemctl enable --now docker
   elif command -v service >/dev/null 2>&1; then
@@ -113,8 +171,102 @@ install_docker() {
   fi
 }
 
-# ---------- panel details ----------
-collect_config() {
+# ================= compose / config =================
+compose_yml() {
+  cat <<EOF
+services:
+  v2node:
+    image: $IMAGE
+    container_name: v2node
+    restart: unless-stopped
+    network_mode: host
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      - ./config.json:/etc/v2node/config.json:ro
+      - ./logs:/var/log/v2node
+EOF
+}
+
+write_compose() {
+  info "Writing $INSTALL_DIR/docker-compose.yml (image: $IMAGE)"
+  if [ "$DRY_RUN" = 1 ]; then compose_yml; else
+    compose_yml | $SUDO tee "$INSTALL_DIR/docker-compose.yml" >/dev/null
+  fi
+}
+
+deploy() { # deploy — assumes $INSTALL_DIR/config.json is in place
+  run $SUDO mkdir -p "$INSTALL_DIR/logs"
+  write_compose
+  info "Pulling image and starting the node..."
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "[dry-run] (cd $INSTALL_DIR && docker compose pull && docker compose up -d)"
+  else
+    ( cd "$INSTALL_DIR" && $SUDO docker compose pull && $SUDO docker compose up -d )
+  fi
+}
+
+verify_new() {
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "[dry-run] would verify: container up + a listening socket owned by the v2node process (works at any log level); any ERROR/panic fails fast"
+    return 0
+  fi
+  info "Verifying the node (listening socket + no errors)..."
+  local i logs
+  for i in $(seq 1 30); do
+    logs=$( cd "$INSTALL_DIR" && $SUDO docker compose logs --tail 80 2>/dev/null )
+    if printf '%s' "$logs" | grep -qE "ERROR|panic"; then
+      warn "errors in the node logs:"
+      printf '%s\n' "$logs" | grep -E "ERROR|panic" | tail -3
+      return 1
+    fi
+    if printf '%s' "$logs" | grep -q "inbound listening"; then
+      printf '%s\n' "$logs" | grep -E "got nodes info|inbound listening" | tail -2
+      return 0
+    fi
+    # Log-level independent: with Log.Level=warning the INFO lines
+    # never print, so also accept a listening socket owned by the
+    # v2node process (host networking).
+    if $SUDO ss -tulnp 2>/dev/null | grep -q '"v2node"'; then
+      info "v2node process is listening:"
+      $SUDO ss -tulnp 2>/dev/null | grep '"v2node"' | head -3
+      return 0
+    fi
+    if ! ( cd "$INSTALL_DIR" && $SUDO docker compose ps --status running 2>/dev/null ) | grep -q v2node; then
+      warn "container is not running"
+      return 1
+    fi
+    sleep 2
+  done
+  warn "verification timed out"
+  return 1
+}
+
+node_version() {
+  if [ "$DRY_RUN" = 1 ]; then echo "(dry-run) v2node vX.Y.Z"; return 0; fi
+  $SUDO docker exec v2node v2node version 2>/dev/null | head -1 || echo "(unknown)"
+}
+
+footer() {
+  cat <<EOF
+
+$1
+  Logs:         cd $INSTALL_DIR && docker compose logs -f
+  Access log:   $INSTALL_DIR/logs/access.log
+  Restart:      cd $INSTALL_DIR && docker compose restart
+  Update:       cd $INSTALL_DIR && docker compose pull && docker compose up -d
+  Stop/remove:  cd $INSTALL_DIR && docker compose down
+EOF
+}
+
+# ================= mode: fresh =================
+do_fresh() {
+  info "No existing install found — fresh install."
+  install_prereqs
+  install_docker
   ask API_HOST "Panel address (e.g. https://panel.example.com/): "
   ask NODE_ID  "Node ID: "
   ask API_KEY  "Node key (API key): "
@@ -122,12 +274,10 @@ collect_config() {
   case "$NODE_ID" in ''|*[!0-9]*) die "node ID must be a number" ;; esac
   [ -n "$API_KEY" ] || die "node key is empty"
   case "$API_HOST" in */) : ;; *) API_HOST="$API_HOST/" ;; esac
-}
 
-write_files() {
   run $SUDO mkdir -p "$INSTALL_DIR/logs"
   if [ -f "$INSTALL_DIR/config.json" ] && [ "$DRY_RUN" = 0 ]; then
-    warn "config.json already exists in $INSTALL_DIR — keeping it (delete it to re-enter panel details)"
+    warn "config.json already exists in $INSTALL_DIR — keeping it"
   else
     info "Writing $INSTALL_DIR/config.json"
     local cfg
@@ -155,58 +305,114 @@ EOF
       $SUDO chmod 600 "$INSTALL_DIR/config.json"
     fi
   fi
-  info "Writing $INSTALL_DIR/docker-compose.yml (image: $IMAGE)"
-  local yml
-  yml=$(cat <<EOF
-services:
-  v2node:
-    image: $IMAGE
-    container_name: v2node
-    restart: unless-stopped
-    network_mode: host
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    volumes:
-      - ./config.json:/etc/v2node/config.json:ro
-      - ./logs:/var/log/v2node
-EOF
-)
-  if [ "$DRY_RUN" = 1 ]; then echo "$yml"; else
-    printf '%s\n' "$yml" | $SUDO tee "$INSTALL_DIR/docker-compose.yml" >/dev/null
-  fi
+  deploy
+  verify_new || die "the node did not come up — check: cd $INSTALL_DIR && docker compose logs"
+  footer "Done — fresh install complete. The node is running in Docker."
 }
 
-start_node() {
-  info "Pulling image and starting the node..."
-  if [ "$DRY_RUN" = 1 ]; then
-    echo "[dry-run] (cd $INSTALL_DIR && docker compose pull && docker compose up -d)"
-    return 0
-  fi
-  ( cd "$INSTALL_DIR" && $SUDO docker compose pull && $SUDO docker compose up -d )
-  sleep 3
-  ( cd "$INSTALL_DIR" && $SUDO docker compose ps )
+# ================= mode: migrate =================
+show_old_settings() {
+  python3 - "$OLD_CONFIG" <<'PYEOF'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+nodes = cfg.get("Nodes") or []
+if not nodes:
+    print("no Nodes in old config", file=sys.stderr); sys.exit(1)
+for n in nodes:
+    key = str(n.get("ApiKey", ""))
+    masked = key[:4] + "****" if len(key) > 4 else "****"
+    print(f"  node: ApiHost={n.get('ApiHost')} NodeID={n.get('NodeID')} ApiKey={masked}")
+print(f"  log level: {(cfg.get('Log') or {}).get('Level')}")
+PYEOF
 }
 
-main() {
-  info "v2node-rust Docker installer"
+backup_old() {
+  BACKUP_DIR="/opt/v2node-migration-backup-$(date +%Y%m%d-%H%M%S)"
+  info "Backing up the old install to $BACKUP_DIR"
+  run $SUDO mkdir -p "$BACKUP_DIR"
+  run $SUDO cp -a "$OLD_CONFIG" "$BACKUP_DIR/config.json"
+  if [ -d "$OLD_BIN_DIR" ]; then run $SUDO cp -a "$OLD_BIN_DIR" "$BACKUP_DIR/bin"; fi
+  if [ -f /etc/systemd/system/v2node.service ]; then
+    run $SUDO cp -a /etc/systemd/system/v2node.service "$BACKUP_DIR/"
+  fi
+  if [ -f /usr/bin/v2node ]; then run $SUDO cp -a /usr/bin/v2node "$BACKUP_DIR/v2node-mgmt"; fi
+  if [ -f /usr/local/bin/v2node ]; then run $SUDO cp -a /usr/local/bin/v2node "$BACKUP_DIR/v2node-bin"; fi
+}
+
+stop_old() {
+  info "Stopping the old node..."
+  case "$OLD_SERVICE" in
+    systemd) run $SUDO systemctl disable --now v2node || true ;;
+    openrc)  run $SUDO rc-service v2node stop || true; run $SUDO rc-update del v2node default || true ;;
+  esac
+  local cid
+  for cid in $OLD_CONTAINERS; do
+    run $SUDO docker stop "$cid" || true
+    run $SUDO docker update --restart=no "$cid" || true
+  done
+}
+
+rollback() {
+  warn "Rolling back to the old Go v2node..."
+  if [ "$DRY_RUN" = 0 ]; then
+    ( cd "$INSTALL_DIR" && $SUDO docker compose down ) || true
+  else
+    echo "[dry-run] (cd $INSTALL_DIR && docker compose down)"
+  fi
+  case "$OLD_SERVICE" in
+    systemd) run $SUDO systemctl enable --now v2node || true ;;
+    openrc)  run $SUDO rc-update add v2node default || true; run $SUDO rc-service v2node start || true ;;
+  esac
+  local cid
+  for cid in $OLD_CONTAINERS; do
+    run $SUDO docker update --restart=unless-stopped "$cid" || true
+    run $SUDO docker start "$cid" || true
+  done
+  die "migration failed and was rolled back. Old node restored; backup kept at $BACKUP_DIR"
+}
+
+do_migrate() {
+  info "Old Go v2node detected — migrating to v2node-rust (Docker) with the same settings."
+  [ "$OLD_CONFIG_EXISTS" = 1 ] || die "old config not found at $OLD_CONFIG"
+  show_old_settings
+  backup_old
   install_prereqs
   install_docker
-  collect_config
-  write_files
-  start_node
-  cat <<EOF
+  stop_old
+  info "Deploying the new node with the SAME config ($OLD_CONFIG)"
+  run $SUDO mkdir -p "$INSTALL_DIR/logs"
+  run $SUDO cp -a "$OLD_CONFIG" "$INSTALL_DIR/config.json"
+  run $SUDO chmod 600 "$INSTALL_DIR/config.json"
+  deploy
+  verify_new || rollback
+  footer "Migration complete — the new Rust node runs in Docker with the old node's settings. Backup: $BACKUP_DIR"
+}
 
-Done. The node is running in Docker.
+# ================= mode: update =================
+do_update() {
+  info "v2node-rust is already installed — updating it."
+  install_prereqs
+  install_docker
+  info "Current version: $(node_version)"
+  deploy
+  verify_new || die "the updated node did not come up — check: cd $INSTALL_DIR && docker compose logs"
+  info "Now running: $(node_version)"
+  footer "Already installed — updated to the latest image. Nothing else changed."
+}
 
-  Logs:         cd $INSTALL_DIR && docker compose logs -f
-  Access log:   $INSTALL_DIR/logs/access.log
-  Restart:      cd $INSTALL_DIR && docker compose restart
-  Update:       cd $INSTALL_DIR && docker compose pull && docker compose up -d
-  Stop/remove:  cd $INSTALL_DIR && docker compose down
-EOF
+# ================= main =================
+main() {
+  info "v2node-rust smart installer"
+  detect
+  if [ -n "$OLD_CONTAINERS" ] || [ "$OLD_SERVICE_ACTIVE" = 1 ]; then
+    do_migrate
+  elif [ "$OUR_INSTALL" = 1 ]; then
+    do_update
+  elif [ "$OLD_CONFIG_EXISTS" = 1 ] || [ -n "$OLD_SERVICE" ]; then
+    do_migrate
+  else
+    do_fresh
+  fi
 }
 
 main "$@"
