@@ -1,15 +1,12 @@
-# Rust release (branch `rust-rewrite` only)
+# Rust release
 #
-# Builds the Rust rewrite on a published release and uploads
+# Builds the Rust v2node on a published release and uploads
 # Linux binaries. Asset names follow the Go workflow's friendly
-# filenames (`.github/build/friendly-filenames.json` in the Go
-# repo): `linux-amd64` -> `linux-64`, `linux-arm64` ->
-# `linux-arm64-v8a`, so the Rust assets are
-# `v2node-linux-64.zip` and `v2node-linux-arm64-v8a.zip`.
-#
-# NOTE: create the GitHub release from a tag on the `rust-rewrite`
-# branch (e.g. `git tag rust-v0.1.0`). The Go release workflow
-# (`release.yml`) is separate and must not run for Rust tags.
+# filenames: `linux-amd64` -> `linux-64`, `linux-arm64` ->
+# `linux-arm64-v8a`, so the assets are
+# `v2node-linux-64.zip` and `v2node-linux-arm64-v8a.zip` —
+# the same names the one-click install script
+# (`script/install.sh`) downloads.
 #
 # The version string is injected at build time via the
 # `V2NODE_VERSION` env var (see `crates/v2node/src/lib.rs`:

@@ -73,7 +73,8 @@ if [[ $arch == "x86_64" || $arch == "x64" || $arch == "amd64" ]]; then
 elif [[ $arch == "aarch64" || $arch == "arm64" ]]; then
     arch="arm64-v8a"
 elif [[ $arch == "s390x" ]]; then
-    arch="s390x"
+    echo -e "${red}Error: ${plain} The Rust build does not provide an s390x release asset (only x86_64 and aarch64 are built)"
+    exit 1
 else
     arch="64"
     echo -e "${red}Failed to detect the architecture, using the default architecture: ${arch}${plain}"
@@ -289,12 +290,16 @@ install_v2node() {
         fi
     fi
 
-    unzip v2node-linux.zip
+    unzip -o v2node-linux.zip
     rm v2node-linux.zip -f
+    # The Rust release zip contains a single folder (v2node-linux-<arch>/)
+    # holding the binary and the README; move the binary up to this directory.
+    if [[ ! -f v2node && -f v2node-linux-*/v2node ]]; then
+        mv v2node-linux-*/v2node ./v2node
+        rm -rf v2node-linux-*/
+    fi
     chmod +x v2node
     mkdir /etc/v2node/ -p
-    cp geoip.dat /etc/v2node/
-    cp geosite.dat /etc/v2node/
     if [[ x"${release}" == x"alpine" ]]; then
         rm /etc/init.d/v2node -f
         cat <<EOF > /etc/init.d/v2node
@@ -354,7 +359,24 @@ EOF
             echo -e "${green}Generated /etc/v2node/config.json from the given parameters${plain}"
             first_install=false
         else
-            cp config.json /etc/v2node/
+            # The Rust release zip has no config template; write the default one
+            cat > /etc/v2node/config.json <<EOF
+{
+    "Log": {
+        "Level": "warning",
+        "Output": "",
+        "Access": "none"
+    },
+    "Nodes": [
+        {
+            "ApiHost": "https://example.com/",
+            "NodeID": 1,
+            "ApiKey": "",
+            "Timeout": 15
+        }
+    ]
+}
+EOF
             first_install=true
         fi
     else
@@ -398,7 +420,6 @@ EOF
     echo "v2node uninstall    - Uninstall v2node"
     echo "v2node version      - Check the v2node version"
     echo "------------------------------------------"
-    curl -fsS --max-time 10 "https://api.v-50.me/counter" || true
 
     if [[ $first_install == true ]]; then
         read -rp "Detected that this is your first time installing v2node. Automatically generate /etc/v2node/config.json? (y/n): " if_generate

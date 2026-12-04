@@ -1,9 +1,4 @@
-# v2node-rust — Rust rewrite (branch `rust-rewrite`)
-
-> **Work in progress — not production-ready.** The Go version on
-> `main` stays the working version until this Rust branch passes
-> interop tests against a real V2Board panel and real clients.
-> Do not replace `main` with this branch yet.
+# v2node-rust
 
 A V2Board backend node server, rewritten in Rust for performance:
 tokio multi-thread runtime, lock-free token-bucket limiter, sharded
@@ -74,7 +69,45 @@ Full plan, research record and honest status:
 
 ## Install
 
-### From a release (Linux x86_64 / aarch64)
+### One-click installation
+
+```sh
+wget -N https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/install.sh && bash install.sh
+```
+
+The script detects your architecture, downloads the latest
+release (`v2node-linux-64.zip` or `v2node-linux-arm64-v8a.zip`),
+installs the binary to `/usr/local/v2node/`, sets up the
+`v2node` systemd service (or OpenRC on Alpine), and installs the
+management script as `/usr/bin/v2node`. To install a specific
+version, pass it as the first argument (`bash install.sh v0.1.0`).
+To generate `/etc/v2node/config.json` non-interactively, pass
+`--api-host`, `--node-id` and `--api-key`:
+
+```sh
+bash install.sh --api-host https://example.com/ --node-id 1 --api-key <key>
+```
+
+Management script usage:
+
+```
+v2node              - Show the management menu (more features)
+v2node start        - Start v2node
+v2node stop         - Stop v2node
+v2node restart      - Restart v2node
+v2node status       - Check v2node status
+v2node enable       - Enable v2node to start on boot
+v2node disable      - Disable v2node from starting on boot
+v2node log          - View v2node logs
+v2node generate     - Generate the v2node configuration file
+v2node update       - Update v2node
+v2node update x.x.x - Update v2node to a specific version
+v2node install      - Install v2node
+v2node uninstall    - Uninstall v2node
+v2node version      - Check the v2node version
+```
+
+### From a release (manual)
 
 Download the asset for your architecture from the
 [releases page](https://github.com/hello963world/v2node-rust/releases)
@@ -87,10 +120,6 @@ cd v2node-linux-64
 ./v2node version
 ./v2node server --config /etc/v2node/config.json
 ```
-
-Rust releases are published from tags on the `rust-rewrite`
-branch only (e.g. `rust-v0.1.0`); the Go releases on `main` are
-unaffected.
 
 ### From source
 
