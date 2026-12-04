@@ -77,6 +77,20 @@ when the config file changes), `-v` for verbosity. `PprofPort`
 (non-zero) exposes the pprof endpoint on `127.0.0.1:<port>`
 only.
 
+## Docker installer script
+
+`script/install-docker.sh` is the one-command setup: it
+installs Docker (+ the compose plugin) and prerequisites when
+missing, prompts for the panel address / node ID / node key
+(or takes `--api-host`, `--node-id`, `--api-key`), writes
+`config.json` and `docker-compose.yml` under
+`/opt/v2node-docker/`, and starts the node from
+`ghcr.io/hello963world/v2node-rust:latest` with the access log
+enabled at `/opt/v2node-docker/logs/access.log`. Re-running it
+against an existing install keeps the existing `config.json`
+and acts as an update (`pull` + recreate). `--dry-run` prints
+everything it would do without changing the system.
+
 ## Logging
 
 The `Log` section controls logging. All fields are optional
