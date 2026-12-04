@@ -53,10 +53,10 @@ fi
 
 # os version
 if [[ -f /etc/os-release ]]; then
-    os_version=$(awk -F'[= ."]' '/VERSION_ID/{print $3}' /etc/os-release)
+    os_version=$(awk -F'[= .\"]' '/VERSION_ID/{print $3}' /etc/os-release)
 fi
 if [[ -z "$os_version" && -f /etc/lsb-release ]]; then
-    os_version=$(awk -F'[= ."]+' '/DISTRIB_RELEASE/{print $2}' /etc/lsb-release)
+    os_version=$(awk -F'[= .\"]+' '/DISTRIB_RELEASE/{print $2}' /etc/lsb-release)
 fi
 
 if [[ x"${release}" == x"centos" ]]; then
@@ -107,7 +107,7 @@ before_show_menu() {
 }
 
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/hello963world/v2node/main/script/install.sh)
+    bash <(curl -Ls https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/install.sh)
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -123,7 +123,7 @@ update() {
     else
         version=$2
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/hello963world/v2node/main/script/install.sh) $version
+    bash <(curl -Ls https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/install.sh) $version
     if [[ $? == 0 ]]; then
         echo -e "${green}Update complete, v2node has been restarted automatically. Please use v2node log to check the running logs${plain}"
         exit
@@ -307,7 +307,7 @@ show_log() {
 }
 
 update_shell() {
-    wget -O /usr/bin/v2node -N --no-check-certificate https://raw.githubusercontent.com/hello963world/v2node/main/script/v2node.sh
+    wget -O /usr/bin/v2node -N --no-check-certificate https://raw.githubusercontent.com/hello963world/v2node-rust/main/script/v2node.sh
     if [[ $? != 0 ]]; then
         echo ""
         echo -e "${red}Failed to download the script, please check whether this machine can connect to GitHub${plain}"
@@ -511,30 +511,7 @@ show_usage() {
 }
 
 show_menu() {
-    echo -e "
-  ${green}v2node backend management script, ${plain}${red}not suitable for Docker${plain}
---- https://github.com/hello963world/v2node ---
-  ${green}0.${plain} Modify configuration
-————————————————
-  ${green}1.${plain} Install v2node
-  ${green}2.${plain} Update v2node
-  ${green}3.${plain} Uninstall v2node
-————————————————
-  ${green}4.${plain} Start v2node
-  ${green}5.${plain} Stop v2node
-  ${green}6.${plain} Restart v2node
-  ${green}7.${plain} Check v2node status
-  ${green}8.${plain} View v2node logs
-————————————————
-  ${green}9.${plain} Enable v2node to start on boot
-  ${green}10.${plain} Disable v2node from starting on boot
-————————————————
-  ${green}11.${plain} Check the v2node version
-  ${green}12.${plain} Upgrade the v2node maintenance script
-  ${green}13.${plain} Generate the v2node configuration file
-  ${green}14.${plain} Open all network ports on the VPS
-  ${green}15.${plain} Exit the script
- "
+    echo -e "\n  ${green}v2node backend management script, ${plain}${red}not suitable for Docker${plain}\n--- https://github.com/hello963world/v2node-rust ---\n  ${green}0.${plain} Modify configuration\n————————————————\n  ${green}1.${plain} Install v2node\n  ${green}2.${plain} Update v2node\n  ${green}3.${plain} Uninstall v2node\n————————————————\n  ${green}4.${plain} Start v2node\n  ${green}5.${plain} Stop v2node\n  ${green}6.${plain} Restart v2node\n  ${green}7.${plain} Check v2node status\n  ${green}8.${plain} View v2node logs\n————————————————\n  ${green}9.${plain} Enable v2node to start on boot\n  ${green}10.${plain} Disable v2node from starting on boot\n————————————————\n  ${green}11.${plain} Check the v2node version\n  ${green}12.${plain} Upgrade the v2node maintenance script\n  ${green}13.${plain} Generate the v2node configuration file\n  ${green}14.${plain} Open all network ports on the VPS\n  ${green}15.${plain} Exit the script\n "
  # Future updates can be added to the string above
     show_status
     echo && read -rp "Please enter your choice [0-15]: " num
