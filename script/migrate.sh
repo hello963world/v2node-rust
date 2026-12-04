@@ -83,10 +83,28 @@ PYEOF
     OLD_SVC="systemd"
   elif [ -f /etc/init.d/v2node ]; then
     OLD_SVC="openrc"
-  else
-    warn "no v2node service found (systemd/OpenRC) — will migrate the config only; stop any old process yourself"
   fi
-  info "Old install detected (service: ${OLD_SVC:-none}, config: $OLD_CONFIG)"
+  # The old node may also run as a Docker container (e.g. part of a
+  # panel stack) with /etc/v2node mounted in — detect any running
+  # container that mounts the old config dir and is not ours.
+  OLD_CONTAINERS=""
+  if command -v docker >/dev/null 2>&1; then
+    local cid mounts
+    for cid in $(docker ps -q 2>/dev/null); do
+      mounts=$(docker inspect --format '{{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}' "$cid" 2>/dev/null)
+      case "$mounts" in
+        *"/etc/v2node"*)
+          local cname
+          cname=$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||')
+          if [ "$cname" != "v2node" ]; then OLD_CONTAINERS="$OLD_CONTAINERS $cid"; fi
+          ;;
+      esac
+    done
+  fi
+  if [ -z "$OLD_SVC" ] && [ -z "$OLD_CONTAINERS" ]; then
+    warn "no v2node service/container found — will migrate the config only; stop any old process yourself"
+  fi
+  info "Old install detected (service: ${OLD_SVC:-none}, old containers:${OLD_CONTAINERS:- none}, config: $OLD_CONFIG)"
 }
 
 backup_old() {
@@ -108,6 +126,13 @@ stop_old() {
     openrc)  run $SUDO rc-service v2node stop || true; run $SUDO rc-update del v2node default || true ;;
     *) : ;;
   esac
+  # Old node running as a Docker container: stop it and disable
+  # its restart policy so it cannot come back and retake the port.
+  local cid
+  for cid in ${OLD_CONTAINERS:-}; do
+    run $SUDO docker stop "$cid" || true
+    run $SUDO docker update --restart=no "$cid" || true
+  done
 }
 
 # ---------- docker ----------
@@ -173,14 +198,28 @@ EOF
 
 verify_new() {
   if [ "$DRY_RUN" = 1 ]; then
-    echo "[dry-run] would poll docker logs up to 60s for 'inbound listening' / panel sync"
+    echo "[dry-run] would verify: container up + a listening socket owned by the v2node process (works at any log level), or 'inbound listening' in the logs; any ERROR/panic fails fast"
     return 0
   fi
-  info "Verifying the new node (panel sync + listening)..."
-  local i
+  info "Verifying the new node (listening socket + no errors)..."
+  local i logs
   for i in $(seq 1 30); do
-    if ( cd "$INSTALL_DIR" && $SUDO docker compose logs --tail 50 2>/dev/null ) | grep -q "inbound listening"; then
-      ( cd "$INSTALL_DIR" && $SUDO docker compose logs --tail 50 2>/dev/null ) | grep -E "got nodes info|inbound listening" | tail -2
+    logs=$( cd "$INSTALL_DIR" && $SUDO docker compose logs --tail 80 2>/dev/null )
+    if printf '%s' "$logs" | grep -qE "ERROR|panic"; then
+      warn "errors in the new node logs:"
+      printf '%s\n' "$logs" | grep -E "ERROR|panic" | tail -3
+      return 1
+    fi
+    if printf '%s' "$logs" | grep -q "inbound listening"; then
+      printf '%s\n' "$logs" | grep -E "got nodes info|inbound listening" | tail -2
+      return 0
+    fi
+    # Log-level independent check: with Log.Level=warning the INFO
+    # lines above never print, so also accept a listening socket
+    # owned by the v2node process (host networking).
+    if $SUDO ss -tulnp 2>/dev/null | grep -q '"v2node"'; then
+      info "v2node process is listening:"
+      $SUDO ss -tulnp 2>/dev/null | grep '"v2node"' | head -3
       return 0
     fi
     if ! ( cd "$INSTALL_DIR" && $SUDO docker compose ps --status running 2>/dev/null ) | grep -q v2node; then
@@ -203,8 +242,16 @@ rollback() {
   case "${OLD_SVC:-}" in
     systemd) run $SUDO systemctl enable --now v2node || true ;;
     openrc)  run $SUDO rc-update add v2node default || true; run $SUDO rc-service v2node start || true ;;
-    *) warn "no old service to restart — old files are in $BACKUP_DIR" ;;
+    *) : ;;
   esac
+  local cid
+  for cid in ${OLD_CONTAINERS:-}; do
+    run $SUDO docker update --restart=unless-stopped "$cid" || true
+    run $SUDO docker start "$cid" || true
+  done
+  if [ -z "${OLD_SVC:-}" ] && [ -z "${OLD_CONTAINERS:-}" ]; then
+    warn "no old service/container to restart — old files are in $BACKUP_DIR"
+  fi
   die "migration failed and was rolled back. Old node restored; backup kept at $BACKUP_DIR"
 }
 
