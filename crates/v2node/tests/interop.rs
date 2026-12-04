@@ -682,15 +682,18 @@ async fn vless_mux_over_ws_echo_through_node() {
             .await
             .unwrap();
     }
-    // Mux New frame: session 1, has-target, TCP, 127.0.0.1:echo_port,
+    // Mux New frame in the REAL xray grammar (metadata length
+    // covers the metadata only; the first data chunk is its own
+    // length-prefixed unit): session 1 -> TCP 127.0.0.1:echo_port,
     // first data "mux-".
-    let mut payload = vec![0u8, 1, 1, 1, 1];
-    payload.extend_from_slice(&echo_port.to_be_bytes());
-    payload.push(1u8);
-    payload.extend_from_slice(&[127, 0, 0, 1]);
-    payload.extend_from_slice(b"mux-");
-    let mut frame = (payload.len() as u16).to_be_bytes().to_vec();
-    frame.extend_from_slice(&payload);
+    let target = Address::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+    let frame = v2node::mux::encode_frame(
+        1,
+        v2node::mux::STATUS_NEW,
+        0,
+        Some((false, &target, echo_port)),
+        Some(b"mux-"),
+    );
     write
         .send(tokio_tungstenite::tungstenite::Message::Binary(
             frame.into(),
@@ -698,14 +701,15 @@ async fn vless_mux_over_ws_echo_through_node() {
         .await
         .unwrap();
     // Keep frame with the rest.
-    let keep = v2node::mux::encode_frame(1, v2node::mux::STATUS_KEEP, 0, b"echo");
+    let keep = v2node::mux::encode_frame(1, v2node::mux::STATUS_KEEP, 0, None, Some(b"echo"));
     write
         .send(tokio_tungstenite::tungstenite::Message::Binary(keep.into()))
         .await
         .unwrap();
 
-    // Accumulate messages: [0,0] response header, then frames whose
-    // reassembled data payloads must equal "mux-echo".
+    // Accumulate messages: [0,0] response header, then frames in
+    // the same grammar whose reassembled data payloads must equal
+    // "mux-echo".
     let mut raw: Vec<u8> = Vec::new();
     let mut data = Vec::new();
     while data.len() < 8 {
@@ -718,24 +722,281 @@ async fn vless_mux_over_ws_echo_through_node() {
             raw.extend_from_slice(&bytes);
         }
         // Parse complete frames out of `raw` (after the 2-byte
-        // VLESS response header).
+        // VLESS response header): [metaLen][meta] then, iff the
+        // OptionData bit is set, [dataLen][data].
         let mut pos = 2;
         data.clear();
-        while raw.len() >= pos + 2 {
-            let n = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
-            if raw.len() < pos + 2 + n {
+        loop {
+            if raw.len() < pos + 2 {
                 break;
             }
-            let p = &raw[pos + 2..pos + 2 + n];
-            assert_eq!(&p[..2], &[0, 1]);
-            if p[2] == v2node::mux::STATUS_KEEP {
-                data.extend_from_slice(&p[4..]);
+            let meta_len = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+            if raw.len() < pos + 2 + meta_len {
+                break;
             }
-            pos += 2 + n;
+            let meta = &raw[pos + 2..pos + 2 + meta_len];
+            let (session, status, has_data) = (
+                u16::from_be_bytes([meta[0], meta[1]]),
+                meta[2],
+                meta[3] & v2node::mux::OPTION_DATA != 0,
+            );
+            let mut next = pos + 2 + meta_len;
+            if has_data {
+                if raw.len() < next + 2 {
+                    break;
+                }
+                let data_len = u16::from_be_bytes([raw[next], raw[next + 1]]) as usize;
+                if raw.len() < next + 2 + data_len {
+                    break;
+                }
+                if session == 1 && status == v2node::mux::STATUS_KEEP {
+                    data.extend_from_slice(&raw[next + 2..next + 2 + data_len]);
+                }
+                next += 2 + data_len;
+            }
+            pos = next;
         }
     }
     assert_eq!(&raw[..2], &[0, 0]);
     assert_eq!(data, b"mux-echo");
+
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Differential interop: a REAL xray-core client with mux enabled
+// against the whole node. This is the test whose absence let the
+// combined-length framing bug ship: the hand-rolled client above
+// used to speak the same wrong grammar as the server, so both
+// sides agreed and real clients still failed. Skipped when no
+// xray binary is available (env V2NODE_XRAY_BIN, else `xray` on
+// PATH) so the suite stays self-contained.
+// ---------------------------------------------------------------------------
+
+fn xray_binary() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("V2NODE_XRAY_BIN") {
+        let p = std::path::PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let out = std::process::Command::new("which")
+        .arg("xray")
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(std::path::PathBuf::from(s));
+        }
+    }
+    None
+}
+
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Spawn an xray client: SOCKS5 on `socks_port`, VLESS+WS with
+/// mux enabled to the node on `node_port`. Returns the guard.
+async fn start_xray_mux_client(
+    xray: &std::path::Path,
+    socks_port: u16,
+    node_port: u16,
+) -> ChildGuard {
+    let config = serde_json::json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "listen": "127.0.0.1", "port": socks_port, "protocol": "socks",
+            "settings": {"udp": true}
+        }],
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{
+                "address": "127.0.0.1", "port": node_port,
+                "users": [{"id": TEST_UUID, "encryption": "none"}]
+            }]},
+            "streamSettings": {
+                "network": "ws", "security": "none",
+                "wsSettings": {"path": "/ws"}
+            },
+            "mux": {"enabled": true, "concurrency": 8}
+        }]
+    });
+    let path = std::env::temp_dir().join(format!(
+        "v2node-xray-client-{}-{socks_port}.json",
+        std::process::id()
+    ));
+    std::fs::write(&path, config.to_string()).unwrap();
+    let child = std::process::Command::new(xray)
+        .args(["run", "-c", path.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("failed to spawn xray client");
+    let guard = ChildGuard(child);
+    // Wait for the SOCKS listener.
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+            .await
+            .is_ok()
+        {
+            return guard;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("xray client socks port {socks_port} never came up");
+}
+
+/// Minimal SOCKS5 CONNECT (IPv4) — returns the relayed stream.
+async fn socks5_connect(socks_port: u16, ip: [u8; 4], port: u16) -> tokio::net::TcpStream {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .unwrap();
+    s.write_all(&[5, 1, 0]).await.unwrap();
+    let mut h = [0u8; 2];
+    s.read_exact(&mut h).await.unwrap();
+    assert_eq!(h, [5, 0]);
+    let mut req = vec![5, 1, 0, 1];
+    req.extend_from_slice(&ip);
+    req.extend_from_slice(&port.to_be_bytes());
+    s.write_all(&req).await.unwrap();
+    let mut rh = [0u8; 4];
+    s.read_exact(&mut rh).await.unwrap();
+    assert_eq!(rh[1], 0, "socks connect rejected: {rh:?}");
+    let mut rest = [0u8; 6];
+    s.read_exact(&mut rest).await.unwrap();
+    s
+}
+
+/// One echo round-trip of `payload` through the socks port (and
+/// therefore through a mux session) to the echo server.
+async fn mux_echo_roundtrip(socks_port: u16, echo_port: u16, payload: &[u8]) {
+    let mut s = socks5_connect(socks_port, [127, 0, 0, 1], echo_port).await;
+    s.write_all(payload).await.unwrap();
+    let mut out = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(20), s.read_exact(&mut out))
+        .await
+        .expect("mux echo round-trip timed out")
+        .unwrap();
+    assert_eq!(out, payload, "mux echo payload mismatch");
+}
+
+#[tokio::test]
+async fn xray_client_mux_tcp_through_node() {
+    let Some(xray) = xray_binary() else {
+        eprintln!("skipping: no xray binary (set V2NODE_XRAY_BIN)");
+        return;
+    };
+    let echo_port = start_echo_server().await;
+    let inbound_port = free_port().await;
+    let socks_port = free_port().await;
+    let config = node_config_with(
+        "vless",
+        inbound_port,
+        serde_json::json!({
+            "network": "ws",
+            "network_settings": {"path": "/ws", "host": ""}
+        }),
+    );
+    let panel = MockPanel::start(config, test_users()).await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let _client = start_xray_mux_client(&xray, socks_port, inbound_port).await;
+
+    // Sequential sessions over the one mux connection.
+    for i in 0..3u8 {
+        mux_echo_roundtrip(socks_port, echo_port, &[b'a' + i; 64]).await;
+    }
+    // A 1 MiB payload: many 8 KiB mux chunks in both directions.
+    let big: Vec<u8> = (0..1_048_576u32).map(|i| (i % 251) as u8).collect();
+    mux_echo_roundtrip(socks_port, echo_port, &big).await;
+    // Concurrent sessions.
+    let mut tasks = Vec::new();
+    for i in 0..8u8 {
+        tasks.push(tokio::spawn(async move {
+            mux_echo_roundtrip(socks_port, echo_port, &[0x40 + i; 512]).await;
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+
+    handle.abort();
+}
+
+/// Same differential path for UDP through mux (XUDP): a SOCKS5
+/// UDP-ASSOCIATE datagram to a UDP echo server, carried as mux
+/// packet frames. Ignored in the sandbox, which blocks UDP
+/// send_to (EPERM) at every hop; run where UDP is permitted.
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+async fn xray_client_mux_udp_through_node() {
+    let Some(xray) = xray_binary() else {
+        eprintln!("skipping: no xray binary (set V2NODE_XRAY_BIN)");
+        return;
+    };
+    // UDP echo server.
+    let udp = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65535];
+        while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+            let _ = udp.send_to(&buf[..n], peer).await;
+        }
+    });
+    let inbound_port = free_port().await;
+    let socks_port = free_port().await;
+    let config = node_config_with(
+        "vless",
+        inbound_port,
+        serde_json::json!({
+            "network": "ws",
+            "network_settings": {"path": "/ws", "host": ""}
+        }),
+    );
+    let panel = MockPanel::start(config, test_users()).await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let _client = start_xray_mux_client(&xray, socks_port, inbound_port).await;
+
+    // SOCKS5 UDP ASSOCIATE.
+    let mut ctrl = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .unwrap();
+    ctrl.write_all(&[5, 1, 0]).await.unwrap();
+    let mut h = [0u8; 2];
+    ctrl.read_exact(&mut h).await.unwrap();
+    ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut rh = [0u8; 4];
+    ctrl.read_exact(&mut rh).await.unwrap();
+    assert_eq!(rh[1], 0);
+    let mut ab = [0u8; 4];
+    ctrl.read_exact(&mut ab).await.unwrap();
+    let mut pb = [0u8; 2];
+    ctrl.read_exact(&mut pb).await.unwrap();
+    let relay_port = u16::from_be_bytes(pb);
+
+    let sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    sock.connect(("127.0.0.1", relay_port)).await.unwrap();
+    let payload = b"mux-udp-echo-payload";
+    let mut pkt = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    pkt.extend_from_slice(&udp_port.to_be_bytes());
+    pkt.extend_from_slice(payload);
+    sock.send(&pkt).await.unwrap();
+    let mut buf = [0u8; 65535];
+    let n = tokio::time::timeout(Duration::from_secs(10), sock.recv(&mut buf))
+        .await
+        .expect("udp mux echo timed out")
+        .unwrap();
+    // Strip the socks UDP header (10 bytes for IPv4).
+    assert_eq!(&buf[10..n], payload);
 
     handle.abort();
 }

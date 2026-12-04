@@ -1148,8 +1148,7 @@ impl VmessHandler {
 
         // 4. Connect upstream, then send the response header (xray
         //    sends it before dispatching the body).
-        let addr = req.address.resolve(req.port).await?;
-        let upstream = TcpStream::connect(addr).await?;
+        let upstream = req.address.connect_tcp(req.port).await?;
         let response = seal_response_header(&req.body_key, &req.body_iv, req.response_header);
         stream.write_all(&response).await?;
         stream.flush().await?;

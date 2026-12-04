@@ -68,7 +68,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -821,8 +820,7 @@ impl ShadowsocksHandler {
             payload_start += 2 + pad;
         }
         let initial = authed.first_payload[payload_start..].to_vec();
-        let target = address.resolve(port).await?;
-        let upstream = TcpStream::connect(target).await?;
+        let upstream = address.connect_tcp(port).await?;
 
         // Response stream: fresh random salt, same user key.
         let mut resp_salt = vec![0u8; salt_len];
