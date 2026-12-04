@@ -6,9 +6,9 @@ import (
 	"sync"
 	"time"
 
-	panel "github.com/wyx2685/v2node/api/v2board"
-	"github.com/wyx2685/v2node/common/format"
-	"github.com/wyx2685/v2node/common/rate"
+	panel "github.com/hello963world/v2node-rust/api/v2board"
+	"github.com/hello963world/v2node-rust/common/format"
+	"github.com/hello963world/v2node-rust/common/rate"
 )
 
 var limitLock sync.RWMutex

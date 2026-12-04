@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wyx2685/v2node/common/counter"
-	"github.com/wyx2685/v2node/common/rate"
-	"github.com/wyx2685/v2node/limiter"
+	"github.com/hello963world/v2node-rust/common/counter"
+	"github.com/hello963world/v2node-rust/common/rate"
+	"github.com/hello963world/v2node-rust/limiter"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
