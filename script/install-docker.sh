@@ -118,11 +118,15 @@ detect() {
 
   [ -f "$OLD_CONFIG" ] && OLD_CONFIG_EXISTS=1
 
-  # Old node in Docker: a running container that mounts the old
-  # config dir and does NOT run our image.
+  # Old node in Docker: a container (running or stopped) that
+  # mounts the old config dir and does NOT run our image.
+  # Containers we renamed in an earlier run (v2node-go-old*) are
+  # the kept old deployment — not a new migration trigger.
   if [ "$HAVE_DOCKER" = 1 ]; then
-    local cid cimg cmounts
-    for cid in $(docker ps -q 2>/dev/null); do
+    local cid cimg cmounts cname
+    for cid in $(docker ps -aq 2>/dev/null); do
+      cname=$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||')
+      case "$cname" in v2node-go-old*) continue ;; esac
       cimg=$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null || echo "")
       case "$cimg" in *v2node-rust*) OUR_INSTALL=1; continue ;; esac
       cmounts=$(docker inspect --format '{{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}' "$cid" 2>/dev/null || echo "")
@@ -236,7 +240,34 @@ write_compose() {
   fi
 }
 
+# If the old container is literally named "v2node", the new
+# container cannot take the name. Rename the old one out of the
+# way (rollback renames it back).
+rename_old_if_named_v2node() {
+  local cid="$1" cname newname
+  cname=$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||')
+  if [ "$cname" = "v2node" ]; then
+    newname="v2node-go-old"
+    if docker inspect "$newname" >/dev/null 2>&1; then newname="v2node-go-old-$(date +%s)"; fi
+    info "Renaming the old container 'v2node' -> '$newname' (the new node needs the name)"
+    run $SUDO docker rename "$cid" "$newname" || true
+  fi
+}
+
+# Deploy-time guard (all modes): a foreign container squatting
+# on the name "v2node" gets renamed before compose up.
+ensure_name_free() {
+  [ "$HAVE_DOCKER" = 1 ] || return 0
+  local existing eimg
+  existing=$(docker ps -aq --filter "name=^/v2node$" 2>/dev/null | head -1)
+  if [ -n "$existing" ]; then
+    eimg=$(docker inspect --format '{{.Config.Image}}' "$existing" 2>/dev/null || echo "")
+    case "$eimg" in *v2node-rust*) : ;; *) rename_old_if_named_v2node "$existing" ;; esac
+  fi
+}
+
 deploy() { # deploy — assumes $INSTALL_DIR/config.json is in place
+  ensure_name_free
   run $SUDO mkdir -p "$INSTALL_DIR/logs"
   write_compose
   info "Pulling image and starting the node..."
@@ -387,6 +418,7 @@ stop_old() {
   for cid in $OLD_CONTAINERS; do
     run $SUDO docker stop "$cid" || true
     run $SUDO docker update --restart=no "$cid" || true
+    if [ "$DRY_RUN" = 0 ]; then rename_old_if_named_v2node "$cid"; fi
   done
 }
 
@@ -401,9 +433,13 @@ rollback() {
     systemd) run $SUDO systemctl enable --now v2node || true ;;
     openrc)  run $SUDO rc-update add v2node default || true; run $SUDO rc-service v2node start || true ;;
   esac
-  local cid
+  local cid cname
   for cid in $OLD_CONTAINERS; do
     run $SUDO docker update --restart=unless-stopped "$cid" || true
+    if [ "$DRY_RUN" = 0 ]; then
+      cname=$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||')
+      case "$cname" in v2node-go-old*) run $SUDO docker rename "$cid" v2node || true ;; esac
+    fi
     run $SUDO docker start "$cid" || true
   done
   die "migration failed and was rolled back. Old node restored; backup kept at $BACKUP_DIR"
