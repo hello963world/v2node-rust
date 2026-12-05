@@ -470,9 +470,40 @@ PYEOF
   info "Old deployment removed."
 }
 
+# If the default old-config path does not exist, try to locate
+# the real one: the -c/--config argument of the old service's
+# ExecStart, or the other common install layout.
+find_old_config() {
+  if [ -f "$OLD_CONFIG" ]; then return 0; fi
+  local found=""
+  if [ "$OLD_SERVICE" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
+    found=$(systemctl cat v2node.service 2>/dev/null \
+      | grep -oE "(-c|--config)[= ][^ ]+" | head -1 | sed -E "s/^(-c|--config)[= ]//")
+  fi
+  if [ -z "$found" ] && [ -f /etc/init.d/v2node ]; then
+    found=$(grep -oE "(-c|--config)[= ][^ ]+" /etc/init.d/v2node 2>/dev/null | head -1 | sed -E "s/^(-c|--config)[= ]//")
+  fi
+  if [ -z "$found" ]; then
+    for p in /usr/local/v2node/config.json /etc/v2node/config.json; do
+      [ -f "$p" ] && found="$p" && break
+    done
+  fi
+  if [ -n "$found" ] && [ -f "$found" ]; then
+    info "Old config found at $found"
+    OLD_CONFIG="$found"
+    OLD_CONFIG_EXISTS=1
+    return 0
+  fi
+  return 1
+}
+
 do_migrate() {
   info "Old Go v2node detected — migrating to v2node-rust (Docker) with the same settings."
-  [ "$OLD_CONFIG_EXISTS" = 1 ] || die "old config not found at $OLD_CONFIG"
+  if ! find_old_config; then
+    warn "Detected an old v2node (service: ${OLD_SERVICE:-none}, containers:${OLD_CONTAINERS:- none}) but its config file was not found."
+    warn "Looked at: /etc/v2node/config.json, the service ExecStart, /usr/local/v2node/config.json."
+    die "Point the script at the config and re-run:  OLD_CONFIG=/path/to/config.json bash install-docker.sh"
+  fi
   show_old_settings
   backup_old
   install_prereqs
