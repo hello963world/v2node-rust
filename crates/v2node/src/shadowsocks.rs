@@ -779,10 +779,16 @@ impl ShadowsocksHandler {
             })
     }
 
-    async fn handle_ss<S>(&self, stream: S, ctx: Arc<InboundCtx>) -> Result<(), Error>
+    async fn handle_ss<S>(
+        &self,
+        stream: S,
+        ctx: Arc<InboundCtx>,
+        meta: &crate::fallback::ConnMeta,
+    ) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        let started = std::time::Instant::now();
         let mut stream = stream;
         let cfg = Arc::clone(&self.config);
         let salt_len = cfg.salt_len();
@@ -820,9 +826,10 @@ impl ShadowsocksHandler {
             payload_start += 2 + pad;
         }
         let initial = authed.first_payload[payload_start..].to_vec();
-        let upstream = address.connect_tcp(port).await?;
 
         // Response stream: fresh random salt, same user key.
+        // (Built before dialling; it writes nothing until the
+        // relay writes, so a failed dial still drops silently.)
         let mut resp_salt = vec![0u8; salt_len];
         rand::rng().fill_bytes(&mut resp_salt);
         let enc = if cfg.is_2022() {
@@ -841,6 +848,35 @@ impl ShadowsocksHandler {
         );
         let key = crate::node::user_tag(&ctx.tag, &authed.uuid);
         let bucket = ctx.bucket_for(&authed.uuid).await;
+        // UDP-over-TCP: sing-box's Shadowsocks outbound with
+        // `udp_over_tcp` addresses its TCP connection to the
+        // magic UoT target; xray intercepts that target at the
+        // outbound dial layer (see `uot.rs`). The decrypted
+        // stream then carries UoT, not a TCP relay.
+        if let Some(version) = crate::uot::version_for_target(&address) {
+            let target = crate::proxy::target_string(&address, port);
+            let result =
+                crate::uot::relay_uot_stream(ss_stream, version, &key, &ctx.traffic, bucket).await;
+            let (up, down) = result.as_ref().copied().unwrap_or((0, 0));
+            let reason = match &result {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("{e}"),
+            };
+            crate::proxy::emit_access(
+                &ctx,
+                meta,
+                "shadowsocks-uot",
+                &authed.uuid,
+                target,
+                started,
+                up,
+                down,
+                &reason,
+            )
+            .await;
+            return result.map(|_| ());
+        }
+        let upstream = address.connect_tcp(port).await?;
         relay(ss_stream, upstream, &key, &ctx.traffic, bucket).await;
         Ok(())
     }
@@ -1067,12 +1103,12 @@ impl crate::proxy::InboundHandler for ShadowsocksHandler {
         &self,
         stream: S,
         ctx: Arc<InboundCtx>,
-        _meta: &crate::fallback::ConnMeta,
+        meta: &crate::fallback::ConnMeta,
     ) -> impl std::future::Future<Output = Result<(), Error>> + Send
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        self.handle_ss(stream, ctx)
+        self.handle_ss(stream, ctx, meta)
     }
 }
 

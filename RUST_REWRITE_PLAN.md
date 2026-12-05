@@ -422,6 +422,59 @@ body key (`server.go EncodeResponseBody`).
   permitted); `cargo clippy --all-targets`: clean; `cargo fmt`:
   clean; benchmarks in `BENCHMARKS.md` (criterion: relay
   5.22 GiB/s unthrottled, ~98 Mbps throttled at 100 Mbps).
+- **UDP-over-TCP (UoT) server support — done** (Dec 4 2026;
+  found by a real user's Hiddify test on node 1: the access log
+  showed 17 VLESS connections to `sp.v2.udp-over-tcp.arpa:0`
+  dying with DNS lookup failures). sing-box/Hiddify clients
+  with `udp_over_tcp` send UDP as a plain TCP-command
+  connection to the magic UoT target; xray-core intercepts
+  that target at the outbound dial layer
+  (`app/proxyman/outbound/uot.go:getUoTConnection`, present
+  since 2022, versioned by commit f57ec13) and bridges the
+  stream to a UDP socket via sing's `uot.NewServerConn`, so
+  the support is protocol-agnostic. New `uot.rs` mirrors it:
+  exact-match magic targets (v2 `sp.v2.udp-over-tcp.arpa`,
+  v1 `sp.udp-over-tcp.arpa`); v2 request header
+  `[isConnect u8][SOCKS-serialized destination]`; connect
+  mode frames `[len u16be][payload]`; packet mode (and v1)
+  frames `[AddrParser address][len][payload]` with sing's
+  non-standard family bytes (0=IPv4, 1=IPv6, 2=FQDN) — all
+  pinned from the sing `common/uot` sources and the sing-box
+  docs (EN + ZH). Hooked into the VLESS, Trojan, VMess and
+  Shadowsocks TCP handlers (the check sits where the target
+  would be dialled; per-user counting + the shared token
+  bucket apply per datagram, as in the VLESS-UDP path;
+  access records `vless-uot` / `trojan-uot` / `vmess-uot` /
+  `shadowsocks-uot`). VMess runs UoT over a duplex bridge
+  between its chunk reader/writer pumps. Research note:
+  vanilla sing-box has **no** `udp_over_tcp` on its
+  VLESS/Trojan/VMess outbounds (the field is rejected as
+  unknown there; their UDP uses XUDP/packetaddr/native) —
+  its real UoT clients are the Shadowsocks, SOCKS/HTTP and
+  Naive outbounds, so the differential test drives those.
+  Differential-tested on a real host (the sandbox blocks UDP
+  `send_to` entirely) against the release binary: real
+  sing-box 1.12.12 (Shadowsocks outbound, UoT v2) passed
+  packet-mode UDP echo + a real DNS query through a SOCKS
+  UDP associate, and connect mode via a detoured DNS lookup
+  (`outbound UoT connect packet connection` in its log;
+  answer exchanged, HTTP fetch completed); a hand-rolled
+  VLESS+UoT client byte-identical to the production capture
+  passed v2 packet, v2 connect (echo + real DNS) and v1
+  packet modes; node access log shows the `*-uot` records
+  with `reason: "ok"` and zero magic-domain DNS failures.
+  `cargo test`: 192 lib tests (8 new UoT framing unit tests:
+  round-trips over 1-byte-fragmented readers, malformed
+  connect flag / address family) + interop suite pass;
+  7 new UoT interop tests (hand-rolled VLESS/Trojan/VMess/SS
+  clients + the sing-box differential) are `#[ignore]`d in
+  the sandbox like the other UDP tests and run where UDP is
+  permitted. Honest gaps: AnyTLS sessions do not check for
+  the magic target yet; mux.cool sessions carrying the magic
+  target as a TCP session destination are not intercepted
+  (sing-box does not combine multiplex with UoT); the SS hook
+  shares the pre-existing gap that plain SS TCP sessions
+  emit no access record (SS-UoT sessions do).
 - **Advanced logging — done** (Dec 4 2026; full config surface
   in `DOCS.md` § Logging): `Log.Level` now also accepts
   `EnvFilter` directive strings for per-module levels (plain

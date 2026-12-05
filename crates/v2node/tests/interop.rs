@@ -1082,3 +1082,649 @@ async fn vless_udp_over_ws_echo_through_node() {
 
     handle.abort();
 }
+
+// ---------------------------------------------------------------------------
+// UDP-over-TCP (UoT) — the sing-box / Hiddify UDP transport.
+//
+// sing-box with `udp_over_tcp` opens a plain TCP-command
+// connection to the magic target `sp.v2.udp-over-tcp.arpa` and
+// speaks UoT inside it (see `uot.rs` for the grammar). These
+// tests drive hand-rolled UoT clients (bytes built by hand, like
+// the other protocol clients above) plus one differential test
+// against the real sing-box binary. All are ignored in the
+// sandbox, which blocks UDP send_to (EPERM); run where UDP is
+// permitted.
+// ---------------------------------------------------------------------------
+
+/// UDP echo server on an ephemeral loopback port.
+async fn start_udp_echo() -> u16 {
+    let udp = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = udp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65535];
+        while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+            let _ = udp.send_to(&buf[..n], peer).await;
+        }
+    });
+    port
+}
+
+/// Open a VLESS TCP-command connection to a UoT magic target and
+/// consume the 2-byte VLESS response header.
+async fn vless_open_uot(inbound_port: u16, magic: &str) -> tokio::net::TcpStream {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    let mut req = Vec::new();
+    req.push(0u8); // version
+    req.extend_from_slice(&uuid_bytes());
+    req.push(0u8); // addons length
+    req.push(1u8); // TCP command
+    req.extend_from_slice(&0u16.to_be_bytes()); // port 0, as sing-box sends
+    req.push(2u8); // domain
+    req.push(magic.len() as u8);
+    req.extend_from_slice(magic.as_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0, 0], "unexpected VLESS response header");
+    stream
+}
+
+/// UoT v2 request header, hand-built: connect flag + SOCKS
+/// address (IPv4 form).
+fn uot_v2_request_ipv4(is_connect: bool, ip: [u8; 4], port: u16) -> Vec<u8> {
+    let mut out = vec![u8::from(is_connect), 1];
+    out.extend_from_slice(&ip);
+    out.extend_from_slice(&port.to_be_bytes());
+    out
+}
+
+/// One packet-mode datagram frame to an IPv4 target, hand-built
+/// in sing's AddrParser format (family 0x00).
+fn uot_packet_frame_ipv4(ip: [u8; 4], port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8];
+    out.extend_from_slice(&ip);
+    out.extend_from_slice(&port.to_be_bytes());
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Read one packet-mode reply frame: AddrParser source + length
+/// + payload. Returns (source family byte, source port, payload).
+async fn read_uot_packet_reply(stream: &mut tokio::net::TcpStream) -> (u8, u16, Vec<u8>) {
+    let mut fam = [0u8; 1];
+    stream.read_exact(&mut fam).await.unwrap();
+    let addr_len = match fam[0] {
+        0 => 4,
+        1 => 16,
+        2 => {
+            let mut l = [0u8; 1];
+            stream.read_exact(&mut l).await.unwrap();
+            l[0] as usize
+        }
+        t => panic!("bad reply address family {t}"),
+    };
+    let mut addr = vec![0u8; addr_len];
+    stream.read_exact(&mut addr).await.unwrap();
+    let mut pb = [0u8; 2];
+    stream.read_exact(&mut pb).await.unwrap();
+    let port = u16::from_be_bytes(pb);
+    let mut lb = [0u8; 2];
+    stream.read_exact(&mut lb).await.unwrap();
+    let len = u16::from_be_bytes(lb) as usize;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.unwrap();
+    (fam[0], port, payload)
+}
+
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+async fn vless_uot_packet_mode_echo_through_node() {
+    let echo_port = start_udp_echo().await;
+    let inbound_port = free_port().await;
+    let panel = MockPanel::start(
+        MockPanel::node_config_json("vless", inbound_port),
+        test_users(),
+    )
+    .await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let mut stream = vless_open_uot(inbound_port, "sp.v2.udp-over-tcp.arpa").await;
+    // v2 request: isConnect = 0 (per-packet addressing).
+    stream
+        .write_all(&uot_v2_request_ipv4(false, [0, 0, 0, 0], 0))
+        .await
+        .unwrap();
+    // Datagram 1: IPv4 target.
+    let payload = b"uot-packet-echo";
+    stream
+        .write_all(&uot_packet_frame_ipv4([127, 0, 0, 1], echo_port, payload))
+        .await
+        .unwrap();
+    let (fam, src_port, got) =
+        tokio::time::timeout(Duration::from_secs(10), read_uot_packet_reply(&mut stream))
+            .await
+            .expect("uot packet reply timed out");
+    assert_eq!(fam, 0);
+    assert_eq!(src_port, echo_port);
+    assert_eq!(got, payload);
+    // Datagram 2 on the same stream: FQDN target (family 0x02),
+    // resolved per packet by the server.
+    let payload2 = b"uot-packet-fqdn";
+    let mut frame = vec![2u8, 9];
+    frame.extend_from_slice(b"localhost");
+    frame.extend_from_slice(&echo_port.to_be_bytes());
+    frame.extend_from_slice(&(payload2.len() as u16).to_be_bytes());
+    frame.extend_from_slice(payload2);
+    stream.write_all(&frame).await.unwrap();
+    let (fam, src_port, got) =
+        tokio::time::timeout(Duration::from_secs(10), read_uot_packet_reply(&mut stream))
+            .await
+            .expect("uot fqdn packet reply timed out");
+    assert_eq!(fam, 0);
+    assert_eq!(src_port, echo_port);
+    assert_eq!(got, payload2);
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+async fn vless_uot_connect_mode_echo_through_node() {
+    let echo_port = start_udp_echo().await;
+    let inbound_port = free_port().await;
+    let panel = MockPanel::start(
+        MockPanel::node_config_json("vless", inbound_port),
+        test_users(),
+    )
+    .await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let mut stream = vless_open_uot(inbound_port, "sp.v2.udp-over-tcp.arpa").await;
+    // v2 request: isConnect = 1, bound to the echo server.
+    stream
+        .write_all(&uot_v2_request_ipv4(true, [127, 0, 0, 1], echo_port))
+        .await
+        .unwrap();
+    // Connect-mode frames are bare [len][payload].
+    let payload = b"uot-connect-echo";
+    let mut frame = (payload.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).await.unwrap();
+    let mut lb = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut lb))
+        .await
+        .expect("uot connect reply timed out")
+        .unwrap();
+    assert_eq!(u16::from_be_bytes(lb) as usize, payload.len());
+    let mut got = vec![0u8; payload.len()];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, payload);
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+async fn vless_uot_v1_echo_through_node() {
+    let echo_port = start_udp_echo().await;
+    let inbound_port = free_port().await;
+    let panel = MockPanel::start(
+        MockPanel::node_config_json("vless", inbound_port),
+        test_users(),
+    )
+    .await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // v1 magic target: no request header at all, packet framing
+    // from the first byte.
+    let mut stream = vless_open_uot(inbound_port, "sp.udp-over-tcp.arpa").await;
+    let payload = b"uot-v1-echo";
+    stream
+        .write_all(&uot_packet_frame_ipv4([127, 0, 0, 1], echo_port, payload))
+        .await
+        .unwrap();
+    let (fam, src_port, got) =
+        tokio::time::timeout(Duration::from_secs(10), read_uot_packet_reply(&mut stream))
+            .await
+            .expect("uot v1 reply timed out");
+    assert_eq!(fam, 0);
+    assert_eq!(src_port, echo_port);
+    assert_eq!(got, payload);
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+async fn trojan_uot_packet_mode_echo_through_node() {
+    use sha2::Digest;
+    let echo_port = start_udp_echo().await;
+    let inbound_port = free_port().await;
+    let panel = MockPanel::start(
+        MockPanel::node_config_json("trojan", inbound_port),
+        test_users(),
+    )
+    .await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let digest = sha2::Sha224::digest(TEST_UUID.as_bytes());
+    let password_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let magic = "sp.v2.udp-over-tcp.arpa";
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    let mut req = Vec::new();
+    req.extend_from_slice(password_hex.as_bytes());
+    req.extend_from_slice(b"\r\n");
+    req.push(1u8); // CONNECT
+    req.push(2u8); // domain
+    req.push(magic.len() as u8);
+    req.extend_from_slice(magic.as_bytes());
+    req.extend_from_slice(&0u16.to_be_bytes());
+    req.extend_from_slice(b"\r\n");
+    stream.write_all(&req).await.unwrap();
+    // Trojan has no response header: the UoT v2 request follows
+    // immediately.
+    stream
+        .write_all(&uot_v2_request_ipv4(false, [0, 0, 0, 0], 0))
+        .await
+        .unwrap();
+    let payload = b"trojan-uot-echo";
+    stream
+        .write_all(&uot_packet_frame_ipv4([127, 0, 0, 1], echo_port, payload))
+        .await
+        .unwrap();
+    let (fam, src_port, got) =
+        tokio::time::timeout(Duration::from_secs(10), read_uot_packet_reply(&mut stream))
+            .await
+            .expect("trojan uot reply timed out");
+    assert_eq!(fam, 0);
+    assert_eq!(src_port, echo_port);
+    assert_eq!(got, payload);
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+async fn vmess_uot_connect_mode_echo_through_node() {
+    let echo_port = start_udp_echo().await;
+    let inbound_port = free_port().await;
+    let panel = MockPanel::start(
+        MockPanel::node_config_json("vmess", inbound_port),
+        test_users(),
+    )
+    .await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // VMess client (AEAD, AES-128-GCM, chunk-stream) whose TCP
+    // target is the UoT magic domain; the body carries a UoT v2
+    // connect-mode session to the echo server.
+    let security = vmess::VmessSecurity::Aes128Gcm;
+    let uuid = uuid_bytes();
+    let ck = vmess::cmd_key(&uuid);
+    let auth_id = vmess::create_auth_id(&ck, now_secs(), [5, 6, 7, 8]);
+    let body_key = [0x33u8; 16];
+    let body_iv = [0x55u8; 16];
+    let plain = vmess::build_plain_header(
+        &body_iv,
+        &body_key,
+        0,    // response header
+        0x01, // OPT_CHUNK_STREAM
+        security,
+        1, // CMD_TCP
+        0, // port 0, as sing-box sends
+        &Address::Domain("sp.v2.udp-over-tcp.arpa".to_string()),
+        &[],
+    );
+    let sealed = vmess::seal_request_header(&ck, &plain, &auth_id, &[0x99u8; 8]);
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    wr.write_all(&sealed).await.unwrap();
+    wr.flush().await.unwrap();
+    let mut resp = [0u8; 38];
+    rd.read_exact(&mut resp).await.unwrap();
+    assert_eq!(
+        vmess::open_response_header(&body_key, &body_iv, &resp).unwrap(),
+        0
+    );
+    let mut writer =
+        vmess::ChunkWriter::new(&mut wr, security, &body_key, &body_iv, &body_key, 0x01).unwrap();
+    // UoT bytes: v2 request (connect, 127.0.0.1:echo) + one frame.
+    let payload = b"vmess-uot-echo";
+    let mut uot = uot_v2_request_ipv4(true, [127, 0, 0, 1], echo_port);
+    uot.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    uot.extend_from_slice(payload);
+    writer.write_chunk(&uot).await.unwrap();
+    writer.flush().await.unwrap();
+    // Read chunks until the [len][payload] reply frame is whole
+    // (chunk boundaries need not align with UoT frames).
+    let (resp_key, resp_iv) = vmess::response_body_key_iv(&body_key, &body_iv);
+    let mut reader =
+        vmess::ChunkReader::new(&mut rd, security, &resp_key, &resp_iv, &body_key, 0x01).unwrap();
+    let mut plain = Vec::new();
+    let read_all = async {
+        while plain.len() < 2 + payload.len() {
+            match reader.next_chunk().await.unwrap() {
+                Some(chunk) => plain.extend_from_slice(&chunk),
+                None => break,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read_all)
+        .await
+        .expect("vmess uot reply timed out");
+    assert_eq!(
+        u16::from_be_bytes([plain[0], plain[1]]) as usize,
+        payload.len()
+    );
+    assert_eq!(&plain[2..], payload);
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+async fn shadowsocks_uot_packet_mode_echo_through_node() {
+    use shadowsocks_crypto::{v1 as ss_v1, CipherKind};
+    use v2node::shadowsocks::{encode_ss_address, TAG_LEN};
+    let echo_port = start_udp_echo().await;
+    let inbound_port = free_port().await;
+    let config = node_config_with(
+        "shadowsocks",
+        inbound_port,
+        serde_json::json!({"cipher": "aes-128-gcm", "server_key": ""}),
+    );
+    let panel = MockPanel::start(config, test_users()).await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let kind = CipherKind::AES_128_GCM;
+    let mut key = vec![0u8; kind.key_len()];
+    ss_v1::openssl_bytes_to_key(TEST_UUID.as_bytes(), &mut key);
+    let salt = [7u8; 16];
+    let mut enc = ss_v1::Cipher::new(kind, &key, &salt);
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    stream.write_all(&salt).await.unwrap();
+    // First chunk plaintext: SS address (the UoT magic target)
+    // + UoT v2 request (packet mode) + one packet-mode datagram.
+    let payload = b"ss-uot-echo";
+    let mut first = Vec::new();
+    encode_ss_address(
+        &Address::Domain("sp.v2.udp-over-tcp.arpa".to_string()),
+        0,
+        &mut first,
+    );
+    first.extend_from_slice(&uot_v2_request_ipv4(false, [0, 0, 0, 0], 0));
+    first.extend_from_slice(&uot_packet_frame_ipv4([127, 0, 0, 1], echo_port, payload));
+    let mut len_buf = vec![0u8; 2 + TAG_LEN];
+    len_buf[..2].copy_from_slice(&(first.len() as u16).to_be_bytes());
+    enc.encrypt_packet(&mut len_buf);
+    stream.write_all(&len_buf).await.unwrap();
+    let mut chunk = first.clone();
+    chunk.resize(first.len() + TAG_LEN, 0);
+    enc.encrypt_packet(&mut chunk);
+    stream.write_all(&chunk).await.unwrap();
+
+    // Response: server salt, then AEAD chunks carrying the UoT
+    // reply frame (chunk boundaries need not align with frames).
+    let mut resp_salt = vec![0u8; 16];
+    stream.read_exact(&mut resp_salt).await.unwrap();
+    let mut dec = ss_v1::Cipher::new(kind, &key, &resp_salt);
+    let mut plain = Vec::new();
+    let read_chunks = async {
+        while plain.len() < 1 + 4 + 2 + 2 + payload.len() {
+            let mut len_chunk = vec![0u8; 2 + TAG_LEN];
+            stream.read_exact(&mut len_chunk).await.unwrap();
+            assert!(dec.decrypt_packet(&mut len_chunk));
+            let len = u16::from_be_bytes([len_chunk[0], len_chunk[1]]) as usize;
+            let mut data = vec![0u8; len + TAG_LEN];
+            stream.read_exact(&mut data).await.unwrap();
+            assert!(dec.decrypt_packet(&mut data));
+            data.truncate(len);
+            plain.extend_from_slice(&data);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read_chunks)
+        .await
+        .expect("ss uot reply timed out");
+    // Packet reply: family 0, 127.0.0.1, echo port, len, payload.
+    assert_eq!(plain[0], 0);
+    assert_eq!(&plain[1..5], &[127, 0, 0, 1]);
+    assert_eq!(u16::from_be_bytes([plain[5], plain[6]]), echo_port);
+    assert_eq!(
+        u16::from_be_bytes([plain[7], plain[8]]) as usize,
+        payload.len()
+    );
+    assert_eq!(&plain[9..], payload);
+
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Differential test: the REAL sing-box binary as the client.
+//
+// Vanilla sing-box has no `udp_over_tcp` on its VLESS/Trojan/
+// VMess outbounds (their UDP uses XUDP / packetaddr / native
+// packet connections — the field is rejected as unknown); the
+// outbounds that carry a real sing `uot` client are Shadowsocks,
+// SOCKS/HTTP and Naive. So this test drives sing-box's
+// Shadowsocks outbound (udp_over_tcp v2) against our Shadowsocks
+// inbound: a SOCKS5 UDP ASSOCIATE through sing-box's mixed
+// inbound, a UDP echo and a real DNS query through the tunnel.
+// (The VLESS/Trojan/VMess hooks are covered by the hand-rolled
+// clients above, byte-identical to the production capture.)
+// Skipped when no sing-box binary is available (env
+// V2NODE_SINGBOX_BIN, else `sing-box` on PATH); ignored in the
+// sandbox (UDP EPERM).
+// ---------------------------------------------------------------------------
+
+fn singbox_binary() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("V2NODE_SINGBOX_BIN") {
+        let p = std::path::PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let out = std::process::Command::new("which")
+        .arg("sing-box")
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(std::path::PathBuf::from(s));
+        }
+    }
+    None
+}
+
+/// Spawn sing-box: mixed inbound on `socks_port`, Shadowsocks
+/// outbound (udp_over_tcp v2) to the node on `node_port`.
+async fn start_singbox_client(
+    singbox: &std::path::Path,
+    socks_port: u16,
+    node_port: u16,
+) -> ChildGuard {
+    let config = serde_json::json!({
+        "log": {"level": "warn"},
+        "inbounds": [{
+            "type": "mixed", "tag": "in",
+            "listen": "127.0.0.1", "listen_port": socks_port
+        }],
+        "outbounds": [{
+            "type": "shadowsocks", "tag": "out",
+            "server": "127.0.0.1", "server_port": node_port,
+            "method": "aes-128-gcm", "password": TEST_UUID,
+            "udp_over_tcp": {"enabled": true, "version": 2}
+        }],
+        "route": {"final": "out"}
+    });
+    let path = std::env::temp_dir().join(format!(
+        "v2node-singbox-client-{}-{socks_port}.json",
+        std::process::id()
+    ));
+    std::fs::write(&path, config.to_string()).unwrap();
+    let child = std::process::Command::new(singbox)
+        .args(["run", "-c", path.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("failed to spawn sing-box client");
+    let guard = ChildGuard(child);
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+            .await
+            .is_ok()
+        {
+            return guard;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("sing-box mixed port {socks_port} never came up");
+}
+
+/// A minimal DNS responder: answers every A query with
+/// 127.0.0.1. Returns its port.
+async fn start_dns_responder() -> u16 {
+    let udp = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = udp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65535];
+        while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+            let q = &buf[..n];
+            if n < 12 {
+                continue;
+            }
+            // Find the end of the question section.
+            let mut i = 12;
+            while i < n && q[i] != 0 {
+                i += 1 + q[i] as usize;
+            }
+            let qend = (i + 5).min(n); // root byte + qtype + qclass
+            let mut resp = Vec::with_capacity(qend + 16);
+            resp.extend_from_slice(&q[..2]); // txid
+            resp.extend_from_slice(&[0x81, 0x80]); // QR, RD, RA
+            resp.extend_from_slice(&q[4..6]); // qdcount
+            resp.extend_from_slice(&[0, 1]); // ancount
+            resp.extend_from_slice(&[0, 0, 0, 0]); // ns + ar
+            resp.extend_from_slice(&q[12..qend]); // question
+            resp.extend_from_slice(&[0xc0, 0x0c]); // name pointer
+            resp.extend_from_slice(&[0, 1, 0, 1]); // A, IN
+            resp.extend_from_slice(&[0, 0, 0, 60]); // TTL
+            resp.extend_from_slice(&[0, 4, 127, 0, 0, 1]); // rdlen + rdata
+            let _ = udp.send_to(&resp, peer).await;
+        }
+    });
+    port
+}
+
+/// Build a one-question DNS wire query (A record).
+fn dns_query(txid: u16, name: &str) -> Vec<u8> {
+    let mut q = Vec::new();
+    q.extend_from_slice(&txid.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00]); // RD
+    q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&[0, 1, 0, 1]); // A, IN
+    q
+}
+
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send_to (EPERM); run where UDP is permitted"]
+async fn singbox_uot_through_node() {
+    let Some(singbox) = singbox_binary() else {
+        eprintln!("skipping: no sing-box binary (set V2NODE_SINGBOX_BIN)");
+        return;
+    };
+    let echo_port = start_udp_echo().await;
+    let dns_port = start_dns_responder().await;
+    let inbound_port = free_port().await;
+    let socks_port = free_port().await;
+    let config = node_config_with(
+        "shadowsocks",
+        inbound_port,
+        serde_json::json!({"cipher": "aes-128-gcm", "server_key": ""}),
+    );
+    let panel = MockPanel::start(config, test_users()).await;
+    let handle = start_node(&panel).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let _client = start_singbox_client(&singbox, socks_port, inbound_port).await;
+
+    // SOCKS5 UDP ASSOCIATE through sing-box's mixed inbound.
+    let mut ctrl = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .unwrap();
+    ctrl.write_all(&[5, 1, 0]).await.unwrap();
+    let mut h = [0u8; 2];
+    ctrl.read_exact(&mut h).await.unwrap();
+    assert_eq!(h, [5, 0]);
+    ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut rh = [0u8; 4];
+    ctrl.read_exact(&mut rh).await.unwrap();
+    assert_eq!(rh[1], 0, "udp associate rejected: {rh:?}");
+    let mut ab = [0u8; 4];
+    ctrl.read_exact(&mut ab).await.unwrap();
+    let mut pb = [0u8; 2];
+    ctrl.read_exact(&mut pb).await.unwrap();
+    let relay_port = u16::from_be_bytes(pb);
+
+    let sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    sock.connect(("127.0.0.1", relay_port)).await.unwrap();
+    let mut buf = [0u8; 65535];
+
+    // 1. UDP echo through UoT (packet mode: the associate uses
+    //    sing-box's shared packet conn).
+    let payload = b"singbox-uot-echo";
+    let mut pkt = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    pkt.extend_from_slice(&echo_port.to_be_bytes());
+    pkt.extend_from_slice(payload);
+    sock.send(&pkt).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(10), sock.recv(&mut buf))
+        .await
+        .expect("sing-box uot echo timed out")
+        .unwrap();
+    assert_eq!(&buf[10..n], payload);
+
+    // 2. A real DNS query through the same UoT session: the
+    //    responder's answer must come back with our txid and the
+    //    A record intact (this is the traffic class that died in
+    //    production: app DNS over UDP).
+    let query = dns_query(0x4242, "example.com");
+    let mut pkt = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    pkt.extend_from_slice(&dns_port.to_be_bytes());
+    pkt.extend_from_slice(&query);
+    sock.send(&pkt).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(10), sock.recv(&mut buf))
+        .await
+        .expect("sing-box uot dns timed out")
+        .unwrap();
+    let resp = &buf[10..n];
+    assert_eq!(&resp[..2], &[0x42, 0x42], "dns txid mismatch");
+    assert_eq!(&resp[6..8], &[0, 1], "dns answer count != 1");
+    assert_eq!(
+        &resp[n - 10 - 4..],
+        &[127, 0, 0, 1],
+        "dns A record mismatch"
+    );
+
+    handle.abort();
+}

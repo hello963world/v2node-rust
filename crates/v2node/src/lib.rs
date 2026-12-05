@@ -30,6 +30,7 @@ pub mod traffic;
 pub mod transport;
 pub mod tuic;
 pub mod udp;
+pub mod uot;
 pub mod vision;
 pub mod vmess;
 pub mod watch;
