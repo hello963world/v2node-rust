@@ -90,6 +90,7 @@ OLD_SERVICE=""
 OLD_SERVICE_ACTIVE=0
 OLD_CONTAINERS=""
 OLD_IMAGES=""
+OLD_CFG_CANDIDATE=""
 OLD_COMPOSE_DIR=""
 OLD_COMPOSE_SERVICE=""
 OLD_CONFIG_EXISTS=0
@@ -129,6 +130,22 @@ detect() {
         *"/etc/v2node"*)
           OLD_CONTAINERS="$OLD_CONTAINERS $cid"
           OLD_IMAGES="$OLD_IMAGES $cimg"
+          # Where does the container get its config from? The
+          # host path behind its /etc/v2node mount — the config
+          # may live in a project dir, not /etc/v2node itself.
+          if [ -z "$OLD_CFG_CANDIDATE" ]; then
+            local pairs src dst
+            pairs=$(docker inspect --format '{{range .Mounts}}{{.Source}}|{{.Destination}};{{end}}' "$cid" 2>/dev/null || echo "")
+            local IFS_OLD="$IFS"; IFS=';'
+            for pair in $pairs; do
+              IFS="$IFS_OLD"
+              src="${pair%%|*}"; dst="${pair##*|}"
+              if [ "$dst" = "/etc/v2node" ]; then OLD_CFG_CANDIDATE="$src/config.json"; fi
+              if [ "$dst" = "/etc/v2node/config.json" ]; then OLD_CFG_CANDIDATE="$src"; fi
+              IFS=';'
+            done
+            IFS="$IFS_OLD"
+          fi
           # Remember its compose project so cleanup can remove
           # the service definition there too.
           local wdir svc
@@ -476,7 +493,11 @@ PYEOF
 find_old_config() {
   if [ -f "$OLD_CONFIG" ]; then return 0; fi
   local found=""
-  if [ "$OLD_SERVICE" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
+  # The host path behind the old container's /etc/v2node mount.
+  if [ -n "$OLD_CFG_CANDIDATE" ] && [ -f "$OLD_CFG_CANDIDATE" ]; then
+    found="$OLD_CFG_CANDIDATE"
+  fi
+  if [ -z "$found" ] && [ "$OLD_SERVICE" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
     found=$(systemctl cat v2node.service 2>/dev/null \
       | grep -oE "(-c|--config)[= ][^ ]+" | head -1 | sed -E "s/^(-c|--config)[= ]//")
   fi
@@ -501,7 +522,7 @@ do_migrate() {
   info "Old Go v2node detected — migrating to v2node-rust (Docker) with the same settings."
   if ! find_old_config; then
     warn "Detected an old v2node (service: ${OLD_SERVICE:-none}, containers:${OLD_CONTAINERS:- none}) but its config file was not found."
-    warn "Looked at: /etc/v2node/config.json, the service ExecStart, /usr/local/v2node/config.json."
+    warn "Looked at: /etc/v2node/config.json, the old container's /etc/v2node mount source, the service ExecStart, /usr/local/v2node/config.json."
     die "Point the script at the config and re-run:  OLD_CONFIG=/path/to/config.json bash install-docker.sh"
   fi
   show_old_settings
