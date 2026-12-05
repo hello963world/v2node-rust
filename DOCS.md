@@ -31,10 +31,10 @@ backend node). For installation only, see the [README](README.md).
 
 | Protocol | Plain TCP | TLS | Notes |
 |---|---|---|---|
-| VLESS | ✅ | ✅ | TCP + UDP (command 2) + Mux (mux.cool v1, TCP/UDP sessions) |
-| Trojan | ✅ | ✅ | CONNECT + UDP associate; password = user UUID |
-| VMess | ✅ | ✅ | AEAD only; AES-128-GCM / ChaCha20-Poly1305; no legacy MD5/`alterId`, no UDP/Mux |
-| Shadowsocks | ✅ | — | Classic AEAD + AEAD-2022 (SIP022, EIH); UDP relay included |
+| VLESS | ✅ | ✅ | TCP + UDP (command 2) + UDP-over-TCP (UoT, see below) + Mux (mux.cool v1, TCP/UDP sessions) |
+| Trojan | ✅ | ✅ | CONNECT + UDP-over-TCP (UoT); password = user UUID |
+| VMess | ✅ | ✅ | AEAD only; AES-128-GCM / ChaCha20-Poly1305; UDP-over-TCP (UoT); no legacy MD5/`alterId`, no native UDP command/Mux |
+| Shadowsocks | ✅ | — | Classic AEAD + AEAD-2022 (SIP022, EIH); UDP relay included; UDP-over-TCP (UoT) |
 | Hysteria2 | — | ✅ (QUIC) | QUIC via quinn; BBR congestion; no Salamander obfs, no Brutal CC |
 | TUIC | — | ✅ (QUIC) | QUIC via quinn; Authenticate/Connect/Packet |
 | AnyTLS | — | ✅ | v1+v2 session protocol over TLS |
@@ -202,12 +202,16 @@ and old configs keep working unchanged:
   Coverage: VLESS, Trojan and VMess over TCP (including their
   TLS/REALITY/WS/gRPC/XHTTP transports), VLESS-UDP sessions
   (`protocol: "vless-udp"`, target is the first datagram's
-  destination), and **mux connections as one aggregate
+  destination), UDP-over-TCP sessions (`protocol:
+  "vless-uot"` / `"trojan-uot"` / `"vmess-uot"` /
+  `"shadowsocks-uot"`, target is the magic UoT domain — the
+  per-datagram destinations are inside the session, like
+  mux), and **mux connections as one aggregate
   record** (`protocol: "vless-mux"`, `target: "mux"`, bytes
   summed over all mux sessions of the connection — mux
   sessions are multiplexed, so per-session records are not
-  emitted). Not covered in this round: Shadowsocks sessions
-  and the QUIC protocols (Hysteria2/TUIC). Connections that
+  emitted). Not covered in this round: plain Shadowsocks TCP
+  sessions and the QUIC protocols (Hysteria2/TUIC). Connections that
   fail before authentication produce no record (there is no
   user to attribute them to); their failures are in the main
   log.
@@ -274,6 +278,21 @@ cargo bench           # criterion benchmarks (relay / VMess KDF / routing)
   password check and dispatcher domain matching.
 - Release profile: `opt-level = 3`, LTO, `codegen-units = 1`,
   `strip = true`.
+- **UDP-over-TCP (UoT)** — sing-box/Hiddify clients that enable
+  `udp_over_tcp` send UDP as a plain TCP connection to the
+  magic target `sp.v2.udp-over-tcp.arpa` (v2) or
+  `sp.udp-over-tcp.arpa` (v1, legacy) and speak the UoT
+  protocol inside the stream. Like xray-core (which intercepts
+  the magic target at its outbound dial layer), the VLESS,
+  Trojan, VMess and Shadowsocks handlers recognise the exact
+  magic target and bridge the stream to real UDP datagrams
+  instead of resolving the name — both v2 modes (connect:
+  `[len][payload]` frames to one destination; packet:
+  per-datagram addressed frames) and v1 framing are supported,
+  with the usual per-user traffic counting and speed limiting.
+  This is **not** mux.cool XUDP (a different protocol, also
+  supported) and not VLESS command 2 (native UDP over the
+  stream, also supported).
 
 ## Project documents
 

@@ -702,6 +702,42 @@ impl VlessHandler {
             }
             VlessCommand::Tcp => {}
         }
+        // UDP-over-TCP (UoT): sing-box / Hiddify clients with
+        // `udp_over_tcp` enabled send UDP as a plain TCP-command
+        // connection to the magic `sp[.v2].udp-over-tcp.arpa`
+        // target. xray intercepts that target at the outbound
+        // dial layer and bridges the stream to a UDP socket
+        // (see `uot.rs`); mirror it here, before the Vision
+        // checks — UoT clients never negotiate a flow, and the
+        // magic domain must never reach DNS.
+        if let Some(version) = crate::uot::version_for_target(&req.address) {
+            let target = target_string(&req.address, req.port);
+            let mut stream = crate::transport::PrefixedStream::new(extra, stream);
+            let result = async {
+                stream.write_all(&vless_response_header()).await?;
+                stream.flush().await?;
+                crate::uot::relay_uot_stream(stream, version, &key, &ctx.traffic, bucket).await
+            }
+            .await;
+            let (up, down) = result.as_ref().copied().unwrap_or((0, 0));
+            let reason = match &result {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("{e}"),
+            };
+            emit_access(
+                &ctx,
+                meta,
+                "vless-uot",
+                &uuid_str,
+                target,
+                started,
+                up,
+                down,
+                &reason,
+            )
+            .await;
+            return result.map(|_| ());
+        }
         // XTLS Vision: the node flow and the client flow must agree,
         // and Vision only works over raw TCP under TLS/REALITY (xray:
         // "XTLS only supports TLS and REALITY directly for now").
@@ -849,6 +885,36 @@ impl TrojanHandler {
             ));
         }
         let target = target_string(&req.address, req.port);
+        // UDP-over-TCP: a CONNECT to the magic UoT target is a
+        // UDP session in disguise (xray intercepts it at the
+        // outbound dial layer — see `uot.rs`). Trojan has no
+        // response header, so the UoT stream starts immediately.
+        if let Some(version) = crate::uot::version_for_target(&req.address) {
+            let extra = prefix[header_len..].to_vec();
+            let key = crate::node::user_tag(&ctx.tag, &uuid_str);
+            let bucket = ctx.bucket_for(&uuid_str).await;
+            let stream = crate::transport::PrefixedStream::new(extra, stream);
+            let result =
+                crate::uot::relay_uot_stream(stream, version, &key, &ctx.traffic, bucket).await;
+            let (up, down) = result.as_ref().copied().unwrap_or((0, 0));
+            let reason = match &result {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("{e}"),
+            };
+            emit_access(
+                &ctx,
+                meta,
+                "trojan-uot",
+                &uuid_str,
+                target,
+                started,
+                up,
+                down,
+                &reason,
+            )
+            .await;
+            return result.map(|_| ());
+        }
         let mut upstream = match req.address.connect_tcp(req.port).await {
             Ok(u) => u,
             Err(e) => {

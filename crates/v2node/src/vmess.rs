@@ -1152,6 +1152,36 @@ impl VmessHandler {
             ));
         }
 
+        // 3b. UDP-over-TCP: a TCP-command request to the magic
+        //     UoT target carries UDP inside the (decrypted) body
+        //     — xray intercepts it at the outbound dial layer, so
+        //     it is handled here instead of dialling (see
+        //     `uot.rs`). The response header goes out first, as
+        //     in the TCP path.
+        if let Some(version) = crate::uot::version_for_target(&req.address) {
+            let target = crate::proxy::target_string(&req.address, req.port);
+            let response = seal_response_header(&req.body_key, &req.body_iv, req.response_header);
+            stream.write_all(&response).await?;
+            stream.flush().await?;
+            let key = crate::node::user_tag(&ctx.tag, &uuid_str);
+            let bucket = ctx.bucket_for(&uuid_str).await;
+            let (up, down) =
+                relay_vmess_uot(stream, &req, version, &key, &ctx.traffic, bucket).await;
+            crate::proxy::emit_access(
+                &ctx,
+                meta,
+                "vmess-uot",
+                &uuid_str,
+                target,
+                started,
+                up,
+                down,
+                "ok",
+            )
+            .await;
+            return Ok(());
+        }
+
         // 4. Connect upstream, then send the response header (xray
         //    sends it before dispatching the body).
         let target = crate::proxy::target_string(&req.address, req.port);
@@ -1187,6 +1217,82 @@ impl VmessHandler {
         .await;
         Ok(())
     }
+}
+
+/// VMess + UDP-over-TCP: the request target is the UoT magic
+/// domain, so after the (already written) response header the
+/// decrypted body is a UoT stream, not a TCP relay. The VMess
+/// chunk layer has no byte-stream adapter, so two pump tasks
+/// bridge it to a `tokio::io::duplex`: one decrypts chunks into
+/// the duplex, the other seals duplex bytes back into chunks.
+/// Counting/throttling happen inside the UoT relay on plaintext
+/// bytes — exactly what `vmess_relay` counts for TCP.
+async fn relay_vmess_uot<S>(
+    client: S,
+    req: &VmessRequest,
+    version: u8,
+    user_key: &str,
+    traffic: &Arc<TrafficCounter>,
+    bucket: Option<Arc<TokenBucket>>,
+) -> (u64, u64)
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (resp_key, resp_iv) = response_body_key_iv(&req.body_key, &req.body_iv);
+    let (client_rd, client_wr) = tokio::io::split(client);
+    let (plain_a, plain_b) = tokio::io::duplex(64 * 1024);
+    let (a_rd, a_wr) = tokio::io::split(plain_a);
+    let (sec, body_key, body_iv, option) = (req.security, req.body_key, req.body_iv, req.option);
+
+    // Client chunks -> plaintext into the duplex.
+    let read_pump = tokio::spawn(async move {
+        let mut a_wr = a_wr;
+        let mut reader =
+            match ChunkReader::new(client_rd, sec, &body_key, &body_iv, &body_key, option) {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+        while let Ok(Some(plain)) = reader.next_chunk().await {
+            if a_wr.write_all(&plain).await.is_err() {
+                break;
+            }
+        }
+        let _ = a_wr.shutdown().await;
+    });
+
+    // Duplex bytes -> sealed chunks back to the client.
+    let write_pump = tokio::spawn(async move {
+        let mut a_rd = a_rd;
+        let mut writer =
+            match ChunkWriter::new(client_wr, sec, &resp_key, &resp_iv, &body_key, option) {
+                Ok(w) => w,
+                Err(_) => return,
+            };
+        let mut buf = Box::new([0u8; 16384]);
+        loop {
+            match a_rd.read(&mut *buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if writer.write_chunk(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    if writer.flush().await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        // End of the UoT session: sealed-empty terminator.
+        let _ = writer.finish().await;
+        let _ = writer.flush().await;
+    });
+
+    let result = crate::uot::relay_uot_stream(plain_b, version, user_key, traffic, bucket).await;
+    read_pump.abort();
+    write_pump.abort();
+    result.unwrap_or((0, 0))
 }
 
 /// Bidirectional VMess relay: client chunks are decrypted to the
