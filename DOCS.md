@@ -126,6 +126,13 @@ existing Go v2node server in place:
    of the configured log level). On failure it automatically
    rolls back: new container removed, old service/container
    started again.
+7. After a verified migration it removes the old deployment
+   completely: old containers and their images, the old
+   service entry in its compose project (validated with
+   `docker compose config`), the systemd/OpenRC unit, old
+   binaries and the old config dir, and the migration backup
+   itself. `--keep-old` skips the cleanup and keeps the old
+   install plus the backup.
 
 ## Logging
 

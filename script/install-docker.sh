@@ -26,6 +26,8 @@
 #   --dir DIR        Install directory (default /opt/v2node-docker)
 #   --image IMAGE    Image to run (default ghcr.io/hello963world/v2node-rust:latest)
 #   --dry-run        Print what would happen, change nothing
+#   --keep-old       Migration only: keep the old install and the
+#                    backup instead of deleting them completely
 #   --yes            Non-interactive: fail instead of prompting
 #
 # Env overrides (testing / unusual layouts):
@@ -64,6 +66,7 @@ while [ $# -gt 0 ]; do
     --dir)      INSTALL_DIR="$2"; shift 2 ;;
     --image)    IMAGE="$2"; shift 2 ;;
     --dry-run)  DRY_RUN=1; shift ;;
+    --keep-old) KEEP_OLD=1; shift ;;
     --yes)      ASSUME_YES=1; shift ;;
     -h|--help)  sed -n '2,40p' "$0"; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
@@ -86,7 +89,11 @@ OUR_INSTALL=0
 OLD_SERVICE=""
 OLD_SERVICE_ACTIVE=0
 OLD_CONTAINERS=""
+OLD_IMAGES=""
+OLD_COMPOSE_DIR=""
+OLD_COMPOSE_SERVICE=""
 OLD_CONFIG_EXISTS=0
+KEEP_OLD=0
 
 detect() {
   command -v docker >/dev/null 2>&1 && HAVE_DOCKER=1
@@ -118,7 +125,21 @@ detect() {
       cimg=$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null || echo "")
       case "$cimg" in *v2node-rust*) OUR_INSTALL=1; continue ;; esac
       cmounts=$(docker inspect --format '{{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}' "$cid" 2>/dev/null || echo "")
-      case "$cmounts" in *"/etc/v2node"*) OLD_CONTAINERS="$OLD_CONTAINERS $cid" ;; esac
+      case "$cmounts" in
+        *"/etc/v2node"*)
+          OLD_CONTAINERS="$OLD_CONTAINERS $cid"
+          OLD_IMAGES="$OLD_IMAGES $cimg"
+          # Remember its compose project so cleanup can remove
+          # the service definition there too.
+          local wdir svc
+          wdir=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$cid" 2>/dev/null || echo "")
+          svc=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null || echo "")
+          if [ -n "$wdir" ] && [ -n "$svc" ]; then
+            OLD_COMPOSE_DIR="$wdir"
+            OLD_COMPOSE_SERVICE="$svc"
+          fi
+          ;;
+      esac
     done
   fi
 }
@@ -371,6 +392,84 @@ rollback() {
   die "migration failed and was rolled back. Old node restored; backup kept at $BACKUP_DIR"
 }
 
+# After a verified migration, remove the old deployment
+# completely: containers + their images, the old service entry
+# in its compose project, the systemd/OpenRC unit, old binaries
+# and the old config dir, and this run's migration backup.
+# (--keep-old skips this and keeps everything.)
+cleanup_old() {
+  if [ "$KEEP_OLD" = 1 ]; then
+    info "Keeping the old install (--keep-old). Backup: $BACKUP_DIR"
+    return 0
+  fi
+  info "Removing the old deployment completely..."
+  local cid img
+  for cid in $OLD_CONTAINERS; do
+    run $SUDO docker rm "$cid" || true
+  done
+  for img in $OLD_IMAGES; do
+    if [ "$DRY_RUN" = 0 ] && [ -n "$(docker ps -a -q --filter "ancestor=$img" 2>/dev/null)" ]; then
+      warn "image $img still used by another container — keeping it"
+    else
+      run $SUDO docker rmi "$img" || true
+    fi
+  done
+  # Remove the old service from its own compose project so a
+  # later `docker compose up` there cannot resurrect it.
+  if [ -n "$OLD_COMPOSE_DIR" ] && [ -n "$OLD_COMPOSE_SERVICE" ]; then
+    local cf=""
+    for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+      [ -f "$OLD_COMPOSE_DIR/$f" ] && cf="$OLD_COMPOSE_DIR/$f" && break
+    done
+    if [ -n "$cf" ]; then
+      if [ "$DRY_RUN" = 1 ]; then
+        echo "[dry-run] remove service '$OLD_COMPOSE_SERVICE' from $cf (validated with docker compose config)"
+      else
+        cp -a "$cf" "$cf.tmp-migrate"
+        if python3 - "$cf" "$OLD_COMPOSE_SERVICE" <<'PYEOF' && ( cd "$OLD_COMPOSE_DIR" && docker compose config -q 2>/dev/null )
+import sys
+path, svc = sys.argv[1], sys.argv[2]
+lines = open(path).read().splitlines(keepends=True)
+out, skip = [], False
+for ln in lines:
+    stripped = ln.strip()
+    indent = len(ln) - len(ln.lstrip())
+    if not skip and indent == 2 and stripped == svc + ":":
+        skip = True
+        continue
+    if skip and stripped and indent <= 2:
+        skip = False
+    if not skip:
+        out.append(ln)
+open(path, "w").writelines(out)
+PYEOF
+        then
+          rm -f "$cf.tmp-migrate"
+          info "Removed service '$OLD_COMPOSE_SERVICE' from $cf"
+        else
+          mv "$cf.tmp-migrate" "$cf"
+          warn "could not safely edit $cf — the old service definition is still there; the stopped container and image are removed, so it cannot run unless the image is rebuilt"
+        fi
+      fi
+    fi
+  fi
+  case "$OLD_SERVICE" in
+    systemd) run $SUDO rm -f /etc/systemd/system/v2node.service; run $SUDO systemctl daemon-reload || true ;;
+    openrc)  run $SUDO rm -f /etc/init.d/v2node ;;
+  esac
+  run $SUDO rm -f /usr/bin/v2node /usr/local/bin/v2node
+  if [ -d "$OLD_BIN_DIR" ]; then run $SUDO rm -rf "$OLD_BIN_DIR"; fi
+  # The old config dir: the new node uses its own copy in
+  # $INSTALL_DIR, so the old one goes too.
+  if [ "$OLD_CONFIG" = "/etc/v2node/config.json" ]; then
+    run $SUDO rm -rf /etc/v2node
+  else
+    run $SUDO rm -f "$OLD_CONFIG"
+  fi
+  if [ -n "$BACKUP_DIR" ]; then run $SUDO rm -rf "$BACKUP_DIR"; fi
+  info "Old deployment removed."
+}
+
 do_migrate() {
   info "Old Go v2node detected — migrating to v2node-rust (Docker) with the same settings."
   [ "$OLD_CONFIG_EXISTS" = 1 ] || die "old config not found at $OLD_CONFIG"
@@ -385,7 +484,12 @@ do_migrate() {
   run $SUDO chmod 600 "$INSTALL_DIR/config.json"
   deploy
   verify_new || rollback
-  footer "Migration complete — the new Rust node runs in Docker with the old node's settings. Backup: $BACKUP_DIR"
+  cleanup_old
+  if [ "$KEEP_OLD" = 1 ]; then
+    footer "Migration complete — the new Rust node runs in Docker with the old node's settings. Backup: $BACKUP_DIR"
+  else
+    footer "Migration complete — the new Rust node runs in Docker with the old node's settings, and the old deployment was removed completely."
+  fi
 }
 
 # ================= mode: update =================
